@@ -1114,7 +1114,7 @@ def _cam16ucs_white_Jp(output_color_space: str) -> float:
     return Jp_w
 
 
-def compress_rgb_cam16ucs_chroma(
+def compress_rgb_cam16ucs_chroma_reference(
     rgb: np.ndarray,
     output_color_space: str,
     *,
@@ -1123,7 +1123,13 @@ def compress_rgb_cam16ucs_chroma(
     power: float,
     lightness_compression: tuple[float, float, float] | None = None,
 ) -> np.ndarray:
-    """CAM16-UCS chroma reduction to the output RGB cube.
+    """CAM16-UCS chroma reduction to the output RGB cube (numpy /
+    colour-science reference implementation).
+
+    This is the readable, library-backed version of the algorithm. The
+    runtime calls :func:`compress_rgb_cam16ucs_chroma`, a numba kernel
+    that reproduces this function pixel for pixel (see
+    ``tests/test_gamut_compression.py``); keep the two in sync.
 
     Same algorithm shape as :func:`compress_rgb_oklch_chroma` but in
     CIECAM16-UCS (Li & Luo 2017). The adapting whitepoint ``XYZ_w`` is
@@ -1189,6 +1195,63 @@ def compress_rgb_cam16ucs_chroma(
         illuminant=white, apply_cctf_encoding=False,
     ))
     return rgb_new
+
+
+_CAM16UCS_FAST_CACHE: dict[str, tuple] = {}
+
+
+def _cam16ucs_fast_context(output_color_space: str) -> tuple:
+    """Per-output-space constants for the numba CAM16-UCS kernel:
+    RGB<->XYZ matrices, viewing-condition scalars, the whitepoint's Jp
+    and the C_max table. Built once and cached."""
+    ctx = _CAM16UCS_FAST_CACHE.get(output_color_space)
+    if ctx is None:
+        from spektrafilm.utils.fast_cam16ucs import cam16_viewing_parameters
+        cs = colour.RGB_COLOURSPACES[output_color_space]
+        xyz_w = _output_cs_whitepoint_xyz(output_color_space)
+        ctx = (
+            np.asarray(cs.matrix_RGB_to_XYZ, dtype=float),
+            np.asarray(cs.matrix_XYZ_to_RGB, dtype=float),
+            cam16_viewing_parameters(xyz_w, _CAM16UCS_L_A, _CAM16UCS_Y_B),
+            _cam16ucs_white_Jp(output_color_space),
+            _get_output_c_max_table("cam16ucs", output_color_space),
+        )
+        _CAM16UCS_FAST_CACHE[output_color_space] = ctx
+    return ctx
+
+
+def compress_rgb_cam16ucs_chroma(
+    rgb: np.ndarray,
+    output_color_space: str,
+    *,
+    threshold: float,
+    limit: float,
+    power: float,
+    lightness_compression: tuple[float, float, float] | None = None,
+) -> np.ndarray:
+    """CAM16-UCS chroma reduction to the output RGB cube.
+
+    Same algorithm and parameters as
+    :func:`compress_rgb_cam16ucs_chroma_reference`, evaluated by a
+    parallel numba kernel (``spektrafilm.utils.fast_cam16ucs``). The
+    reference path runs the CAM16 forward and inverse through
+    colour-science and is roughly 30x slower on multi-megapixel
+    images; the kernel reproduces it to floating-point precision.
+    """
+    from spektrafilm.utils.fast_cam16ucs import compress_rgb_cam16ucs_fast
+    m_rgb_to_xyz, m_xyz_to_rgb, viewing_parameters, Jp_white, c_max_table = (
+        _cam16ucs_fast_context(output_color_space)
+    )
+    return compress_rgb_cam16ucs_fast(
+        rgb,
+        matrix_rgb_to_xyz=m_rgb_to_xyz,
+        matrix_xyz_to_rgb=m_xyz_to_rgb,
+        viewing_parameters=viewing_parameters,
+        Jp_white=Jp_white,
+        lightness_compression=lightness_compression,
+        knee=(threshold, limit, power),
+        c_max_table=c_max_table,
+    )
 
 
 def compress_rgb(

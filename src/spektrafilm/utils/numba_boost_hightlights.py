@@ -15,7 +15,7 @@ def _boost_curve_kernel(
     for i in prange(h):
         for j in range(w):
             for ch in range(c):
-                xv = x[i, j, ch]
+                xv = np.float64(x[i, j, ch])
                 if xv <= raw_x0:
                     y[i, j, ch] = xv
                 else:
@@ -74,7 +74,9 @@ def boost_highlights(
     if midgray < 0.0:
         raise ValueError("midgray must be >= 0")
 
-    x = np.asarray(x, dtype=np.float64)
+    gpu = type(x).__module__.startswith('cupy')
+    if not gpu:
+        x = np.asarray(x, dtype=(np.float32 if getattr(x, 'dtype', None) == np.float32 else np.float64))
     if x.ndim != 3:
         raise ValueError("x must be a 3D array, e.g. HxWxC")
     if not x.flags["C_CONTIGUOUS"]:
@@ -92,17 +94,17 @@ def boost_highlights(
         y = out
 
     if boost_ev == 0:
-        np.copyto(y, x)
+        y[...] = x
         return y
 
-    max_raw = np.max(x)
+    max_raw = float(x.max())
     if max_raw == 0.0:
         y.fill(0.0)
         return y
 
     raw_x0 = np.clip(midgray * (2.0 ** protect_ev), 0.0, max_raw)
     if raw_x0 == max_raw:
-        np.copyto(y, x)
+        y[...] = x
         return y
 
     a = 28.0 ** (1.0 - boost_range)
@@ -115,6 +117,9 @@ def boost_highlights(
     inv_max_raw = 1.0 / max_raw
     boost_scale = k * max_raw
 
+    if gpu:
+        from spektrafilm.gpu import kernels as G
+        return G.boost_curve(x, y, inv_max_raw, a, raw_x0, boost_scale)
     _boost_curve_kernel(x, y, inv_max_raw, a, raw_x0, boost_scale)
     return y
 

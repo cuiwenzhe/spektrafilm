@@ -1,4 +1,6 @@
 import numpy as np
+from numba import njit, prange
+from spektrafilm.utils.dtypes import as_image, is_gpu_array
 import scipy
 from spektrafilm.utils.fast_interp import fast_interp
 
@@ -20,28 +22,64 @@ def interpolate_exposure_to_density(log_exposure_rgb, density_curves, log_exposu
     if np.size(gamma_factor)==1:
         gamma_factor = [gamma_factor, gamma_factor, gamma_factor]
     gamma_factor = np.array(gamma_factor)
-    density_cmy = np.zeros((log_exposure_rgb.shape[0], log_exposure_rgb.shape[1], 3))
     # for channel in np.arange(3):
     #     sel = ~np.isnan(density_curves[:,channel])
     #     density_cmy[:,:,channel] = np.interp(log_exposure_rgb[:,:,channel],
     #                                          log_exposure[sel]/gamma_factor[channel],
     #                                          density_curves[sel,channel])
-    density_cmy = fast_interp(np.ascontiguousarray(log_exposure_rgb),
+    density_cmy = fast_interp(as_image(log_exposure_rgb),
                               log_exposure[:,None]/gamma_factor[None,:],
                               density_curves)
     return density_cmy
 
 
+@njit(parallel=True, fastmath=True, cache=True)
+def _interp_layers_kernel(density_cmy, x_axis, y_layers, sign, out):
+    # density_cmy: (H, W, 3); x_axis: (K, 3) monotonic per channel (already
+    # sign-flipped for positive film); y_layers: (K, S, 3); out: (H, W, S, 3).
+    # Same arithmetic as fast_interp (right-biased searchsorted, endpoint
+    # clamping, precomputed reciprocal dx) evaluated once per pixel/channel
+    # for all S sublayers, instead of S repeated full-size lookups.
+    H, W, C = density_cmy.shape
+    K = x_axis.shape[0]
+    S = y_layers.shape[1]
+    inv_dx = np.empty((K - 1, C), dtype=x_axis.dtype)
+    for c in range(C):
+        for i in range(K - 1):
+            dx = x_axis[i + 1, c] - x_axis[i, c]
+            inv_dx[i, c] = 1.0 / dx if dx != 0 else 0.0
+    for i in prange(H):
+        for j in range(W):
+            for c in range(C):
+                x = sign * np.float64(density_cmy[i, j, c])
+                xa = x_axis[:, c]
+                if x <= xa[0]:
+                    for sl in range(S):
+                        out[i, j, sl, c] = y_layers[0, sl, c]
+                elif x >= xa[K - 1]:
+                    for sl in range(S):
+                        out[i, j, sl, c] = y_layers[K - 1, sl, c]
+                else:
+                    idx = np.searchsorted(xa, x, side='right')
+                    low = idx - 1
+                    t = (x - xa[low]) * inv_dx[low, c]
+                    for sl in range(S):
+                        y0 = y_layers[low, sl, c]
+                        out[i, j, sl, c] = y0 + t * (y_layers[low + 1, sl, c] - y0)
+
+
 def interp_density_cmy_layers(density_cmy, density_curves, density_curves_layers, positive_film=False):
-    density_cmy_layers = np.zeros((density_cmy.shape[0], density_cmy.shape[1], 3, 3)) # x,y,layer,rgb
+    density_cmy = as_image(density_cmy)
+    x_axis = np.ascontiguousarray(density_curves, dtype=np.float64)
+    y_layers = np.ascontiguousarray(density_curves_layers, dtype=np.float64)
+    sign = -1.0 if positive_film else 1.0
     if positive_film:
-        for ch in np.arange(3):
-            density_cmy_layers[:,:,:,ch] = fast_interp(-np.repeat(density_cmy[:,:,ch,np.newaxis], 3, -1),
-                                                       -density_curves[:,ch], density_curves_layers[:,:,ch])
-    else:
-        for ch in np.arange(3):
-            density_cmy_layers[:,:,:,ch] = fast_interp(np.repeat(density_cmy[:,:,ch,np.newaxis], 3, -1),
-                                                       density_curves[:,ch], density_curves_layers[:,:,ch])
+        x_axis = -x_axis
+    if is_gpu_array(density_cmy):
+        from spektrafilm.gpu import kernels as G
+        return G.interp_density_cmy_layers(density_cmy, x_axis, y_layers, sign)
+    density_cmy_layers = np.empty((density_cmy.shape[0], density_cmy.shape[1], y_layers.shape[1], 3), dtype=density_cmy.dtype) # x,y,layer,rgb
+    _interp_layers_kernel(density_cmy, x_axis, y_layers, sign, density_cmy_layers)
     return density_cmy_layers
     
 # This method was used for multilayer grain, but it is not used anymore

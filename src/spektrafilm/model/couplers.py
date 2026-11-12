@@ -2,7 +2,9 @@ import numpy as np
 from opt_einsum import contract
 
 from spektrafilm.runtime.params_schema import DirCouplersParams
-from spektrafilm.utils.fast_gaussian_filter import fast_gaussian_filter, fast_exponential_filter
+from spektrafilm.utils.dtypes import like
+from spektrafilm.utils.fast_color import apply_matrix_3x3
+from spektrafilm.utils.fast_gaussian_filter import axpby_inplace, fast_gaussian_filter, fast_exponential_filter
 from spektrafilm.model.density_curves import interpolate_exposure_to_density
 
 def compute_density_curves_before_dir_couplers(density_curves, log_exposure, dir_couplers_matrix, positive=False):
@@ -93,16 +95,24 @@ def compute_exposure_correction_dir_couplers(log_raw, density_cmy, density_max,
     numpy.ndarray: The modified raw exposure data after applying the effect of inhibitors.
     """
     if positive:
-        density_silver = density_max - density_cmy
+        density_silver = like(np.asarray(density_max, dtype=float), density_cmy) - density_cmy
     else:
-        density_silver = np.copy(density_cmy)
+        density_silver = density_cmy.copy()
     density_silver += high_exposure_couplers_shift*density_silver**2
     # density_silver[..., k] generated in donor layer k contributes to receiver m
     # through dir_couplers_matrix[k, m].
-    log_raw_correction = contract('ijk, km->ijm', density_silver, dir_couplers_matrix)
+    # out[..., m] = sum_k density_silver[..., k] * M[k, m]; the fused kernel
+    # also yields a C-contiguous result (opt_einsum returned a channel-major
+    # layout that forced a copy in every downstream filter).
+    log_raw_correction = apply_matrix_3x3(density_silver, np.asarray(dir_couplers_matrix, dtype=float).T)
     if diffusion_size_pixel>0:
-        log_raw_correction = ( (1-diffusion_exp_tail_weight)*fast_gaussian_filter(log_raw_correction, diffusion_size_pixel)
-                                       + fast_exponential_filter(log_raw_correction, diffusion_tail_size_pixel)*diffusion_exp_tail_weight)
+        gaussian_part = fast_gaussian_filter(log_raw_correction, diffusion_size_pixel)
+        tail_part = fast_exponential_filter(log_raw_correction, diffusion_tail_size_pixel)
+        # correction = (1 - w) * gaussian + w * tail, in place on the fresh gaussian buffer
+        log_raw_correction = axpby_inplace(gaussian_part, tail_part,
+                                           1.0 - diffusion_exp_tail_weight, diffusion_exp_tail_weight)
+        # corrected = log_raw - correction
+        return axpby_inplace(log_raw_correction, log_raw, -1.0, 1.0)
     log_raw_corrected = log_raw - log_raw_correction
     return log_raw_corrected
 

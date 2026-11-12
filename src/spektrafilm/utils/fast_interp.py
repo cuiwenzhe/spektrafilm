@@ -2,8 +2,16 @@ import numpy as np
 import numba
 import time
 
-@numba.njit(parallel=True, fastmath=True, cache=True)
 def fast_interp(image, x_axis, y_vals):
+    """Dispatching wrapper: see _fast_interp_cpu for the algorithm."""
+    if type(image).__module__.startswith('cupy'):
+        from spektrafilm.gpu import kernels as G
+        return G.fast_interp(image, x_axis, y_vals)
+    return _fast_interp_cpu(image, x_axis, y_vals)
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _fast_interp_cpu(image, x_axis, y_vals):
     """
     Perform 1-D linear interpolation on an N-dimensional array where the
     last dimension is 3. The x_axis can be:
@@ -58,7 +66,7 @@ def fast_interp(image, x_axis, y_vals):
     # Process each "pixel" (each row of length 3).
     for i in numba.prange(n):
         for c in range(3):
-            x = flat_image[i, c]
+            x = np.float64(flat_image[i, c])
             # Choose proper x_axis and inv_dx for this channel.
             if common_axis:
                 xa = x_axis

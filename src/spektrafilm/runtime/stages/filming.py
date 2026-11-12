@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from spektrafilm.utils.dtypes import is_gpu_array, like
+from spektrafilm.utils.fast_math import log10_floor_inplace
+
 from spektrafilm.model.illuminants import standard_illuminant
 from spektrafilm.model.color_filters import compute_band_pass_filter
 from spektrafilm.model.diffusion import apply_diffusion_filter_um, apply_gaussian_blur_um, apply_halation_um, boost_highlights
@@ -40,6 +43,9 @@ class FilmingStage:
     def auto_exposure(self, image: np.ndarray) -> float:
         if self._camera.auto_exposure:
             small_preview = self._resize_service.small_preview(image)
+            if is_gpu_array(small_preview):
+                import cupy as cp
+                small_preview = cp.asnumpy(small_preview)
             autoexposure_ev = measure_autoexposure_ev(
                 small_preview,
                 self._io.input_color_space,
@@ -66,9 +72,8 @@ class FilmingStage:
         )
         raw = apply_gaussian_blur_um(raw, self._camera.lens_blur_um, self._resize_service.pixel_size_um)
         raw = apply_halation_um(raw, self._film_render.halation, self._resize_service.pixel_size_um)
-        raw *= self._color_reference_service.black_white_filming_exposure_correction()
-        log_raw = np.log10(np.fmax(raw, 0.0) + 1e-10)
-        return log_raw
+        raw *= like(np.asarray(self._color_reference_service.black_white_filming_exposure_correction(), dtype=float), raw)
+        return log10_floor_inplace(raw)
 
     def develop(self, log_raw: np.ndarray) -> np.ndarray:
         return develop(

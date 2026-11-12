@@ -159,7 +159,7 @@ def cubic_interp_lut_at_3d(lut, r, g, b):
 @njit(parallel=True, cache=True)
 def _apply_lut_constant_3d(lut, image):
     height, width, _ = image.shape
-    output = np.empty((height, width, 3), dtype=lut.dtype)
+    output = np.empty((height, width, 3), dtype=image.dtype)
     value = _constant_lut_value_3d(lut)
     for i in prange(height):
         for j in range(width):
@@ -175,13 +175,13 @@ def _apply_lut_cubic_3d(lut, image):
     Apply cubic interpolation to a 3D LUT with reflected boundary handling.
     """
     height, width, _ = image.shape
-    output = np.empty((height, width, 3), dtype=lut.dtype)
+    output = np.empty((height, width, 3), dtype=image.dtype)
     scale = lut.shape[0] - 1
     for i in prange(height):
         for j in range(width):
-            r_in = image[i, j, 0] * scale
-            g_in = image[i, j, 1] * scale
-            b_in = image[i, j, 2] * scale
+            r_in = np.float64(image[i, j, 0]) * scale
+            g_in = np.float64(image[i, j, 1]) * scale
+            b_in = np.float64(image[i, j, 2]) * scale
             out_val = _cubic_interp_lut_at_3d(lut, r_in, g_in, b_in)
             output[i, j, 0] = out_val[0]
             output[i, j, 1] = out_val[1]
@@ -464,13 +464,13 @@ def _pchip_interp_lut_at_3d_prepared(lut, slope_x, slope_y, slope_z, cell_min, c
 @njit(parallel=True, cache=True)
 def _apply_lut_pchip_3d_prepared(lut, slope_x, slope_y, slope_z, cell_min, cell_max, image):
     height, width, _ = image.shape
-    output = np.empty((height, width, 3), dtype=lut.dtype)
+    output = np.empty((height, width, 3), dtype=image.dtype)
     scale = lut.shape[0] - 1
     for i in prange(height):
         for j in range(width):
-            r_in = image[i, j, 0] * scale
-            g_in = image[i, j, 1] * scale
-            b_in = image[i, j, 2] * scale
+            r_in = np.float64(image[i, j, 0]) * scale
+            g_in = np.float64(image[i, j, 1]) * scale
+            b_in = np.float64(image[i, j, 2]) * scale
             out_val = _pchip_interp_lut_at_3d_prepared(lut, slope_x, slope_y, slope_z, cell_min, cell_max, r_in, g_in, b_in)
             output[i, j, 0] = out_val[0]
             output[i, j, 1] = out_val[1]
@@ -482,7 +482,11 @@ def apply_lut_pchip_3d(lut, image):
     Apply the PCHIP 3D LUT path using precomputed per-axis slopes.
     Pass the tuple returned by prepare_lut_pchip_3d().
     """
-    lut, slope_x, slope_y, slope_z, cell_min, cell_max = prepare_lut_pchip_3d(lut)
+    prepared = prepare_lut_pchip_3d(lut)
+    if type(image).__module__.startswith('cupy'):
+        from spektrafilm.gpu import kernels as G
+        return G.apply_lut_pchip_3d(prepared, image)
+    lut, slope_x, slope_y, slope_z, cell_min, cell_max = prepared
     if lut.shape[0] == 1:
         return _apply_lut_constant_3d(lut, image)
     return _apply_lut_pchip_3d_prepared(lut, slope_x, slope_y, slope_z, cell_min, cell_max, image)
@@ -560,6 +564,9 @@ def apply_lut_cubic_2d(lut, image):
     Here the image channels represent the (x, y) coordinates.
     """
     visible_size = lut.shape[0]
+    if type(image).__module__.startswith('cupy'):
+        from spektrafilm.gpu import kernels as G
+        return G.apply_lut_cubic_2d(lut, image)
     if visible_size < 2:
         return _apply_lut_linear_2d(lut, image)
     return _apply_lut_cubic_2d(lut, image)
@@ -569,12 +576,12 @@ def apply_lut_cubic_2d(lut, image):
 def _apply_lut_linear_2d(lut, image):
     height, width, _ = image.shape
     channels = lut.shape[2]
-    output = np.empty((height, width, channels), dtype=np.float64)
+    output = np.empty((height, width, channels), dtype=image.dtype)
     size = lut.shape[0]
     for i in prange(height):
         for j in range(width):
-            x_in = image[i, j, 0] * (size - 1)
-            y_in = image[i, j, 1] * (size - 1)
+            x_in = np.float64(image[i, j, 0]) * (size - 1)
+            y_in = np.float64(image[i, j, 1]) * (size - 1)
             out_val = linear_interp_lut_at_2d(lut, x_in, y_in)
             for c in range(channels):
                 output[i, j, c] = out_val[c]
@@ -588,12 +595,12 @@ def _apply_lut_cubic_2d(lut, image):
     """
     height, width, _ = image.shape
     channels = lut.shape[2]
-    output = np.empty((height, width, channels), dtype=np.float64)
+    output = np.empty((height, width, channels), dtype=image.dtype)
     scale = lut.shape[0] - 1
     for i in prange(height):
         for j in range(width):
-            x_in = image[i, j, 0] * scale
-            y_in = image[i, j, 1] * scale
+            x_in = np.float64(image[i, j, 0]) * scale
+            y_in = np.float64(image[i, j, 1]) * scale
             out_val = _cubic_interp_lut_at_2d(lut, x_in, y_in)
             for c in range(channels):
                 output[i, j, c] = out_val[c]
@@ -628,7 +635,7 @@ def apply_lut_cubic_scipy(lut, image):
         # Using x and y channels.
         coords[0] = image[:, :, 0] * (L - 1)
         coords[1] = image[:, :, 1] * (L - 1)
-        output = np.empty((height, width, channels), dtype=np.float64)
+        output = np.empty((height, width, channels), dtype=image.dtype)
         for c in range(channels):
             output[:, :, c] = map_coordinates(lut[..., c], coords, order=3, mode='reflect')
         return output

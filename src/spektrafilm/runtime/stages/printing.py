@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import numpy as np
+
+from spektrafilm.utils.fast_math import log10_floor_inplace, pow10_scaled
 from opt_einsum import contract
 
 from spektrafilm.model.diffusion import apply_diffusion_filter_um
@@ -50,15 +52,15 @@ class PrintingStage:
             data_max=np.nanmax(self._film.data.density_curves, axis=0),
             use_lut=self._settings.use_enlarger_lut,
         )    
-        raw = 10**log_raw_print
-        raw *= self._enlarger.print_exposure
-        raw *= self._color_reference_service.black_white_printing_exposure_correction()
+        scale = self._enlarger.print_exposure * np.asarray(
+            self._color_reference_service.black_white_printing_exposure_correction(), dtype=float)
+        raw = pow10_scaled(log_raw_print, scale)
         raw = apply_diffusion_filter_um(
             raw,
             self._enlarger.diffusion_filter,
             pixel_size_um=self._resize_service.pixel_size_um,
         )
-        return np.log10(np.fmax(raw, 0.0) + 1e-10)
+        return log10_floor_inplace(raw)
 
     def develop(self, log_raw: np.ndarray) -> np.ndarray:
                 

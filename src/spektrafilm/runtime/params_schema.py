@@ -227,6 +227,12 @@ class SettingsParams:
     use_scanner_lut: bool = False
     lut_resolution: int = 17
     use_fast_stats: bool = False
+    # Storage dtype of full-size image buffers: "float64" (default) or
+    # "float32" (half the memory traffic; kernels still compute in float64).
+    compute_dtype: str = "float64"
+    # "cpu" (default) or "cuda": keep every full-size buffer on the GPU
+    # (requires cupy + numba-cuda; see spektrafilm.gpu).
+    device: str = "cpu"
     preview_max_size: int = 640
     preview_mode: bool = False
     neutral_print_filters_from_database: bool = True

@@ -14,6 +14,11 @@ def fast_binomial(N_arr, p_arr):
           * If n*p*(1-p) > 10, uses a Normal approximation,
           * Otherwise uses the inversion method.
 
+    Sampling is always done with q = min(p, 1-p) and mirrored back
+    (Binomial(n, p) == n - Binomial(n, 1-p)). Without the mirror, the
+    inversion branch with p close to 1 and large n underflows
+    (1-p)**n to 0, loops n times and returns n with zero variance.
+
     Supports input arrays of any shape.
 
     Parameters
@@ -33,46 +38,51 @@ def fast_binomial(N_arr, p_arr):
     flat_p = p_arr.ravel()
     flat_result = result.ravel()
     n_elements = flat_N.shape[0]
-    n_threshold = 25
 
     for i in prange(n_elements):
-        n_val = flat_N[i]
-        p_val = flat_p[i]
-        if p_val <= 0.0:
-            flat_result[i] = 0
-        elif p_val >= 1.0:
-            flat_result[i] = n_val
-        else:
-            if n_val < n_threshold:
-                count = 0
-                for k in range(n_val):
-                    if np.random.rand() < p_val:
-                        count += 1
-                flat_result[i] = count
-            else:
-                mean = n_val * p_val
-                var = n_val * p_val * (1.0 - p_val)
-                if var > 10:
-                    z = np.random.randn()
-                    approx = mean + sqrt(var) * z
-                    approx_int = int(np.round(approx))
-                    if approx_int < 0:
-                        approx_int = 0
-                    elif approx_int > n_val:
-                        approx_int = n_val
-                    flat_result[i] = approx_int
-                else:
-                    u = np.random.rand()
-                    cdf = 0.0
-                    prob = (1.0 - p_val) ** n_val
-                    k = 0
-                    while cdf < u and k <= n_val:
-                        cdf += prob
-                        if k < n_val:
-                            prob = prob * ((n_val - k) / (k + 1)) * (p_val / (1.0 - p_val))
-                        k += 1
-                    flat_result[i] = k - 1
+        flat_result[i] = _binomial_one(flat_N[i], flat_p[i])
     return result
+
+@njit(inline='always', cache=True)
+def _binomial_one(n_val, p_in):
+    """Single binomial variate; see fast_binomial for the algorithm."""
+    n_threshold = 25
+    if p_in <= 0.0:
+        return 0
+    if p_in >= 1.0:
+        return n_val
+    flip = p_in > 0.5
+    p_val = 1.0 - p_in if flip else p_in
+    if n_val < n_threshold:
+        count = 0
+        for k in range(n_val):
+            if np.random.rand() < p_val:
+                count += 1
+    else:
+        mean = n_val * p_val
+        var = mean * (1.0 - p_val)
+        if var > 10:
+            z = np.random.randn()
+            approx_int = int(np.round(mean + sqrt(var) * z))
+            if approx_int < 0:
+                approx_int = 0
+            elif approx_int > n_val:
+                approx_int = n_val
+            count = approx_int
+        else:
+            u = np.random.rand()
+            cdf = 0.0
+            prob = (1.0 - p_val) ** n_val
+            k = 0
+            while cdf < u and k <= n_val:
+                cdf += prob
+                if k < n_val:
+                    prob = prob * ((n_val - k) / (k + 1)) * (p_val / (1.0 - p_val))
+                k += 1
+            count = k - 1
+    if flip:
+        return n_val - count
+    return count
 
 @njit(parallel=True, cache=True)
 def fast_poisson(lam_arr):
@@ -100,28 +110,30 @@ def fast_poisson(lam_arr):
     flat_lam = lam_arr.ravel()
     flat_result = result.ravel()
     n_elements = flat_lam.shape[0]
-    lam_threshold = 30.0
 
     for i in prange(n_elements):
-        lam = flat_lam[i]
-        if lam <= 0.0:
-            flat_result[i] = 0
-        elif lam < lam_threshold:
-            L = exp(-lam)
-            p_val = 1.0
-            k = 0
-            while p_val > L:
-                k += 1
-                p_val *= np.random.rand()
-            flat_result[i] = k - 1
-        else:
-            z = np.random.randn()
-            sample = lam + sqrt(lam) * z
-            sample_int = int(np.round(sample))
-            if sample_int < 0:
-                sample_int = 0
-            flat_result[i] = sample_int
+        flat_result[i] = _poisson_one(flat_lam[i])
     return result
+
+@njit(inline='always', cache=True)
+def _poisson_one(lam):
+    """Single Poisson variate; see fast_poisson for the algorithm."""
+    lam_threshold = 30.0
+    if lam <= 0.0:
+        return 0
+    if lam < lam_threshold:
+        L = exp(-lam)
+        p_val = 1.0
+        k = 0
+        while p_val > L:
+            k += 1
+            p_val *= np.random.rand()
+        return k - 1
+    z = np.random.randn()
+    sample_int = int(np.round(lam + sqrt(lam) * z))
+    if sample_int < 0:
+        sample_int = 0
+    return sample_int
 
 @njit(parallel=True, cache=True)
 def fast_lognormal(mu_arr, sigma_arr):
@@ -213,7 +225,35 @@ def fast_lognormal_from_mean_std(mean_arr, std_arr):
 
     return fast_lognormal(mu_arr, sigma_arr)
 
+@njit(parallel=True, cache=True)
+def _lognormal_const_kernel(out, mu, sigma):
+    flat = out.ravel()
+    for i in prange(flat.shape[0]):
+        flat[i] = exp(mu + sigma * np.random.randn())
+
+
+def fast_lognormal_const(shape, mean, std):
+    """Lognormal field with constant linear-space mean and std; same
+    parametrisation as fast_lognormal_from_mean_std, without the two
+    full-size parameter arrays."""
+    out = np.empty(shape, dtype=np.float64)
+    mean = float(mean)
+    std = float(std)
+    if mean <= 0:
+        out.fill(1.0)
+        return out
+    sigma2 = np.log(1.0 + (std * std) / (mean * mean))
+    sigma = sqrt(sigma2)
+    mu = np.log(mean) - sigma2 / 2.0
+    if sigma < 1e-6:
+        out.fill(exp(mu))
+        return out
+    _lognormal_const_kernel(out, mu, sigma)
+    return out
+
+
 def warmup_fast_stats():
+    fast_lognormal_const((2, 2), 2.0, 0.5)
     """
     Warm up the fast random variate functions using small dummy arrays.
 

@@ -1,5 +1,6 @@
 import numpy as np
 from spektrafilm.utils.fast_interp_lut import apply_lut_3d, apply_lut_cubic_2d
+from spektrafilm.utils.fast_math import normalize_range
 
 def _as_channel_bounds(bounds):
     bounds_array = np.asarray(bounds, dtype=np.float64)
@@ -41,7 +42,7 @@ def compute_with_lut(data, function, xmin=(0.0, 0.0, 0.0), xmax=(1.0, 1.0, 1.0),
         raise ValueError('xmax must be greater than xmin')
     if lut is None:
         lut = _create_lut_3d(function, xmin, xmax, steps)
-    data_normalized = (data - xmin) / (xmax - xmin)
+    data_normalized = normalize_range(data, xmin, xmax)
     return apply_lut_3d(lut, data_normalized), lut
 
 def warmup_luts():

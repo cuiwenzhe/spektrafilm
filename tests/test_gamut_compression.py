@@ -487,3 +487,70 @@ class TestPerceptualChromaAlgorithmSpecific:
         L_in = float(colour.XYZ_to_Oklab(xyz_in)[0])
         L_out = float(colour.XYZ_to_Oklab(xyz_out)[0])
         assert abs(L_in - L_out) < 1e-3
+
+
+class TestCam16ucsFastKernel:
+    """The runtime's CAM16-UCS compression is a numba kernel; it must
+    reproduce the colour-science reference implementation."""
+
+    @staticmethod
+    def _run(rgb, knee, lightness):
+        from spektrafilm.utils.gamut_compression import (
+            compress_rgb_cam16ucs_chroma,
+            compress_rgb_cam16ucs_chroma_reference,
+        )
+        t, l, p = knee
+        kwargs = dict(output_color_space="sRGB", threshold=t, limit=l,
+                      power=p, lightness_compression=lightness)
+        return (
+            compress_rgb_cam16ucs_chroma(rgb, **kwargs),
+            compress_rgb_cam16ucs_chroma_reference(rgb, **kwargs),
+        )
+
+    @pytest.mark.parametrize("knee,lightness", [
+        ((0.0, 1.0, 6.0), (0.7, 1.0, 2.2)),   # runtime defaults
+        ((0.8, 1.2, 1.5), None),
+    ])
+    def test_matches_reference_in_and_out_of_gamut(self, knee, lightness):
+        rng = np.random.default_rng(1234)
+        rgb = np.concatenate([
+            rng.random((64, 64, 3)),                  # in-gamut
+            rng.random((64, 64, 3)) * 2.5 - 0.3,      # out-of-gamut / bright
+            rng.random((64, 64, 3)) * 1e-3,           # near black
+        ], axis=0)
+        # The reference is ill-conditioned for negative luminance (its
+        # output explodes); the simulation never produces Y < 0, so
+        # restrict the comparison to physically plausible pixels.
+        import colour
+        Y = colour.RGB_to_XYZ(rgb, colourspace="sRGB",
+                              apply_cctf_decoding=False)[..., 1]
+        rgb = rgb[Y > 0].reshape(-1, 1, 3)
+        fast, ref = self._run(rgb, knee, lightness)
+        assert fast.shape == ref.shape
+        assert np.isfinite(fast).all()
+        np.testing.assert_allclose(fast, ref, rtol=1e-9, atol=1e-10)
+
+    def test_special_points(self):
+        rgb = np.array([[
+            [0, 0, 0], [1, 1, 1], [0.5, 0.5, 0.5], [1, 0, 0], [0, 1, 0],
+            [0, 0, 1], [1, 1, 0], [0, 1, 1], [1, 0, 1], [2, 2, 2],
+            [-0.2, 0.5, 1.3], [1.5, 0.0, 0.0],
+        ]], dtype=float)
+        fast, ref = self._run(rgb, (0.0, 1.0, 6.0), (0.7, 1.0, 2.2))
+        np.testing.assert_allclose(fast, ref, rtol=1e-9, atol=1e-10)
+
+    def test_preserves_shape_and_dtype(self):
+        from spektrafilm.utils.gamut_compression import compress_rgb_cam16ucs_chroma
+        rgb = np.random.default_rng(0).random((5, 7, 3)).astype(np.float32)
+        out = compress_rgb_cam16ucs_chroma(
+            rgb, output_color_space="sRGB", threshold=0.0, limit=1.0, power=6.0,
+        )
+        assert out.shape == rgb.shape
+        # storage dtype is preserved (float32 in -> float32 out); the
+        # arithmetic itself runs in float64 inside the kernel
+        assert out.dtype == np.float32
+        out64 = compress_rgb_cam16ucs_chroma(
+            rgb.astype(np.float64), output_color_space="sRGB", threshold=0.0, limit=1.0, power=6.0,
+        )
+        assert out64.dtype == np.float64
+        np.testing.assert_allclose(out, out64, atol=1e-6)

@@ -1,6 +1,6 @@
 import numpy as np
 import scipy.ndimage
-from spektrafilm.utils.fast_gaussian_filter import fast_exponential_filter, fast_gaussian_filter
+from spektrafilm.utils.fast_gaussian_filter import axpby_inplace, fast_exponential_filter, fast_gaussian_filter
 from spektrafilm.utils.numba_boost_hightlights import boost_highlights
 
 def apply_unsharp_mask(image, sigma=0.0, amount=0.0):
@@ -52,8 +52,11 @@ def apply_halation_um(raw, halation, pixel_size_um):
     if s_amount > 0 and (np.any(sigma_c_px > 0) or np.any(lambda_t_px > 0)):
         core = fast_gaussian_filter(raw, np.maximum(sigma_c_px, 1e-6))
         tail = fast_exponential_filter(raw, np.maximum(lambda_t_px, 1e-6))
-        scattered = (1.0 - w_s) * core + w_s * tail
-        raw = (1.0 - s_amount) * raw + s_amount * scattered
+        # scattered = (1 - w_s) * core + w_s * tail, accumulated in place
+        axpby_inplace(core, tail, 1.0 - w_s, w_s)
+        # raw = (1 - s) * raw + s * scattered  (never mutates the caller's raw)
+        axpby_inplace(core, raw, s_amount, 1.0 - s_amount)
+        raw = core
 
     # 2. Halation pass — additive multi-bounce sum scaled by halation_amount:
     #    E2 = E1 + halation_amount * Σ_{k=1..N} a_k * G(sigma_h * sqrt(k)) * E1
@@ -68,13 +71,20 @@ def apply_halation_um(raw, halation, pixel_size_um):
     if N >= 1 and np.any(a_tot > 0) and np.any(sigma_h_px > 0):
         decay = np.array([rho ** (k - 1) for k in range(1, N + 1)], dtype=np.float64)
         decay /= decay.sum()
-        halation_blur = np.zeros_like(raw)
+        halation_blur = None
         for k, wk in zip(range(1, N + 1), decay):
             sigma_k_px = np.maximum(sigma_h_px * np.sqrt(k), 1e-6)
-            halation_blur += wk * fast_gaussian_filter(raw, sigma_k_px)
-        raw = raw + a_tot * halation_blur
+            component = fast_gaussian_filter(raw, sigma_k_px)
+            if halation_blur is None:
+                halation_blur = axpby_inplace(component, component, wk, 0.0)
+            else:
+                axpby_inplace(halation_blur, component, 1.0, wk)
         if halation.halation_renormalize:
-            raw = raw / (1.0 + a_tot)
+            # raw = (raw + a_tot * blur) / (1 + a_tot)
+            axpby_inplace(halation_blur, raw, a_tot / (1.0 + a_tot), 1.0 / (1.0 + a_tot))
+        else:
+            axpby_inplace(halation_blur, raw, a_tot, 1.0)
+        raw = halation_blur
 
     return raw
 

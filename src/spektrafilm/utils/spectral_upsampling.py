@@ -9,6 +9,8 @@ import scipy.special
 
 from spektrafilm.profiles.io import Hanatos2025SensitivityAdaptation
 from spektrafilm.utils.fast_interp_lut import apply_lut_cubic_2d
+from spektrafilm.utils.fast_color import matrix_rgb_to_xyz_adapted, rgb_to_tc_b_matrix
+from colour.utilities import domain_range_scale
 from spektrafilm.config import SPECTRAL_SHAPE, STANDARD_OBSERVER_CMFS
 from spektrafilm.model.illuminants import standard_illuminant
 
@@ -130,21 +132,19 @@ def _rgb_to_tc_b(rgb, color_space='ITU-R BT.2020', apply_cctf_decoding=False, re
     # CIECAM16 and the spektrafilm output-side CAM16-UCS algorithm use
     # internally, so the input chromaticity projection stays in the
     # same adaptation family as the output gamut compression.
-    xyz = colour.RGB_to_XYZ(rgb, colourspace=color_space,
-                            apply_cctf_decoding=apply_cctf_decoding,
-                            illuminant=illu_xy,
-                            chromatic_adaptation_transform='CAT16')
-    b = np.sum(xyz, axis=-1)
-    xy = xyz[...,0:2] / np.fmax(b[...,None], 1e-10)
-    # Previously: xy = np.clip(xy, 0, 1). Removed because the input gamut
-    # compression baked into the tc_lut at build time (see
-    # gamut_compression.remap_tc_lut_for_compression) now handles OOG
-    # chromaticities correctly via the LUT itself. _tri2quad below already
-    # clamps each output component to [0, 1] for the (rare) inputs that
-    # also fall outside the lower xy triangle, so the LUT lookup
-    # coordinates remain in-bounds.
-    tc = _tri2quad(xy)
-    b = np.nan_to_num(b)
+    # Same maths as colour.RGB_to_XYZ(rgb, color_space, illuminant=illu_xy,
+    # chromatic_adaptation_transform='CAT16') followed by b = sum(xyz),
+    # xy = xyz[:2] / max(b, 1e-10) and _tri2quad(xy), fused in one numba
+    # kernel (see utils.fast_color). The input gamut compression baked into
+    # the tc_lut handles OOG chromaticities; _tri2quad clamps the lookup
+    # coordinates to [0, 1].
+    if apply_cctf_decoding:
+        cs = colour.RGB_COLOURSPACES[color_space]
+        if cs.cctf_decoding is not None:
+            with domain_range_scale("ignore"):
+                rgb = cs.cctf_decoding(rgb)
+    M = matrix_rgb_to_xyz_adapted(color_space, illu_xy, 'CAT16')
+    tc, b = rgb_to_tc_b_matrix(rgb, M)
     return tc, b
 
 ################################################################################

@@ -1,6 +1,8 @@
 import numpy as np
 from numba import njit, prange
 
+from spektrafilm.utils.dtypes import is_gpu_array
+
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -41,7 +43,15 @@ def _reflect(i, n):
 
 
 # ---------------------------------------------------------------------------
-# Small-sigma path: fused tile-based separable FIR
+# Kernels operate on (n, m, C) C-contiguous arrays and process the channel
+# range [c0, c1) with one sigma. Channels sharing a sigma are filtered in a
+# single sweep with a contiguous inner loop over c; channels with their own
+# sigma are processed one at a time, reading the strided channel in place.
+# Either way no per-channel copy of the input or output is made.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Small-sigma path: fused strip-based separable FIR
 #
 # Strip-fused vertical+horizontal convolution. Each parallel task processes
 # a horizontal strip and keeps its intermediate in a per-strip buffer that
@@ -53,61 +63,75 @@ _STRIP_H = 16
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _fir_2d_fused(image, output, kernel, radius):
-    n, m = image.shape
+def _fir_fused(image, output, c0, c1, kernel, radius):
+    n, m, _ = image.shape
+    nc = c1 - c0
     strip_h = _STRIP_H
     n_strips = (n + strip_h - 1) // strip_h
     for s in prange(n_strips):
         i0 = s * strip_h
         i1 = min(i0 + strip_h, n)
         sn = i1 - i0
-        tmp = np.zeros((sn, m), dtype=image.dtype)
+        tmp = np.zeros((sn, m, nc), dtype=np.float64)
         # Vertical pass: accumulate image rows weighted by the kernel into tmp.
         for k in range(-radius, radius + 1):
             kw = kernel[k + radius]
             for li in range(sn):
                 ii = _reflect(i0 + li + k, n)
                 for j in range(m):
-                    tmp[li, j] += image[ii, j] * kw
+                    for c in range(nc):
+                        tmp[li, j, c] += image[ii, j, c0 + c] * kw
         # Horizontal pass: split into reflected edges + reflect-free interior.
         if 2 * radius >= m:
             for li in range(sn):
                 i = i0 + li
                 for j in range(m):
-                    sval = 0.0
-                    for k in range(-radius, radius + 1):
-                        jj = _reflect(j + k, m)
-                        sval += tmp[li, jj] * kernel[k + radius]
-                    output[i, j] = sval
+                    for c in range(nc):
+                        sval = 0.0
+                        for k in range(-radius, radius + 1):
+                            jj = _reflect(j + k, m)
+                            sval += tmp[li, jj, c] * kernel[k + radius]
+                        output[i, j, c0 + c] = sval
         else:
             for li in range(sn):
                 i = i0 + li
                 for j in range(radius):
-                    sval = 0.0
-                    for k in range(-radius, radius + 1):
-                        jj = _reflect(j + k, m)
-                        sval += tmp[li, jj] * kernel[k + radius]
-                    output[i, j] = sval
+                    for c in range(nc):
+                        sval = 0.0
+                        for k in range(-radius, radius + 1):
+                            jj = _reflect(j + k, m)
+                            sval += tmp[li, jj, c] * kernel[k + radius]
+                        output[i, j, c0 + c] = sval
                 for j in range(radius, m - radius):
-                    sval = 0.0
-                    for k in range(-radius, radius + 1):
-                        sval += tmp[li, j + k] * kernel[k + radius]
-                    output[i, j] = sval
+                    for c in range(nc):
+                        sval = 0.0
+                        for k in range(-radius, radius + 1):
+                            sval += tmp[li, j + k, c] * kernel[k + radius]
+                        output[i, j, c0 + c] = sval
                 for j in range(m - radius, m):
-                    sval = 0.0
-                    for k in range(-radius, radius + 1):
-                        jj = _reflect(j + k, m)
-                        sval += tmp[li, jj] * kernel[k + radius]
-                    output[i, j] = sval
+                    for c in range(nc):
+                        sval = 0.0
+                        for k in range(-radius, radius + 1):
+                            jj = _reflect(j + k, m)
+                            sval += tmp[li, jj, c] * kernel[k + radius]
+                        output[i, j, c0 + c] = sval
 
 
-def _gaussian_filter_2d_small(image, sigma, truncate):
+@njit(parallel=True, cache=True)
+def _copy_channels(image, output, c0, c1):
+    n, m, _ = image.shape
+    for i in prange(n):
+        for j in range(m):
+            for c in range(c0, c1):
+                output[i, j, c] = image[i, j, c]
+
+
+def _filter_small(image, output, c0, c1, sigma, truncate):
     if sigma <= 0.0:
-        return image.copy()
+        _copy_channels(image, output, c0, c1)
+        return
     kernel, radius = _gaussian_kernel_1d(float(sigma), float(truncate))
-    output = np.empty_like(image)
-    _fir_2d_fused(image, output, kernel, radius)
-    return output
+    _fir_fused(image, output, c0, c1, kernel, radius)
 
 
 # ---------------------------------------------------------------------------
@@ -135,89 +159,102 @@ def _yvv_coeffs(sigma):
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _iir_horizontal(image, output, B, B1, B2, B3):
-    n, m = image.shape
+def _iir_horizontal(image, output, c0, c1, B, B1, B2, B3):
+    n, m, _ = image.shape
+    nc = c1 - c0
     for i in prange(n):
-        x0 = image[i, 0]
-        w1 = x0
-        w2 = x0
-        w3 = x0
+        w1 = np.empty(nc, dtype=np.float64)
+        w2 = np.empty(nc, dtype=np.float64)
+        w3 = np.empty(nc, dtype=np.float64)
+        for c in range(nc):
+            x0 = image[i, 0, c0 + c]
+            w1[c] = x0
+            w2[c] = x0
+            w3[c] = x0
         for j in range(m):
-            w = B * image[i, j] + B1 * w1 + B2 * w2 + B3 * w3
-            output[i, j] = w
-            w3 = w2
-            w2 = w1
-            w1 = w
-        xn = output[i, m - 1]
-        y1 = xn
-        y2 = xn
-        y3 = xn
+            for c in range(nc):
+                w = B * image[i, j, c0 + c] + B1 * w1[c] + B2 * w2[c] + B3 * w3[c]
+                output[i, j, c0 + c] = w
+                w3[c] = w2[c]
+                w2[c] = w1[c]
+                w1[c] = w
+        for c in range(nc):
+            xn = output[i, m - 1, c0 + c]
+            w1[c] = xn
+            w2[c] = xn
+            w3[c] = xn
         for j in range(m - 1, -1, -1):
-            y = B * output[i, j] + B1 * y1 + B2 * y2 + B3 * y3
-            output[i, j] = y
-            y3 = y2
-            y2 = y1
-            y1 = y
+            for c in range(nc):
+                y = B * output[i, j, c0 + c] + B1 * w1[c] + B2 * w2[c] + B3 * w3[c]
+                output[i, j, c0 + c] = y
+                w3[c] = w2[c]
+                w2[c] = w1[c]
+                w1[c] = y
 
 
 _IIR_COL_CHUNK = 32
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _iir_vertical(image, output, B, B1, B2, B3):
+def _iir_vertical(image, output, c0, c1, B, B1, B2, B3):
     # Process columns in chunks: state vectors carry the per-column
     # recurrence while the inner k-loop iterates contiguously across the
     # chunk so reads/writes touch adjacent memory each row.
-    n, m = image.shape
+    n, m, _ = image.shape
+    nc = c1 - c0
     chunk = _IIR_COL_CHUNK
     n_chunks = (m + chunk - 1) // chunk
-    for c in prange(n_chunks):
-        j0 = c * chunk
+    for ch in prange(n_chunks):
+        j0 = ch * chunk
         j1 = min(j0 + chunk, m)
         cs = j1 - j0
-        s1 = np.empty(cs, dtype=np.float64)
-        s2 = np.empty(cs, dtype=np.float64)
-        s3 = np.empty(cs, dtype=np.float64)
+        s1 = np.empty((cs, nc), dtype=np.float64)
+        s2 = np.empty((cs, nc), dtype=np.float64)
+        s3 = np.empty((cs, nc), dtype=np.float64)
         for k in range(cs):
-            x0 = image[0, j0 + k]
-            s1[k] = x0
-            s2[k] = x0
-            s3[k] = x0
+            for c in range(nc):
+                x0 = image[0, j0 + k, c0 + c]
+                s1[k, c] = x0
+                s2[k, c] = x0
+                s3[k, c] = x0
         for i in range(n):
             for k in range(cs):
-                x = image[i, j0 + k]
-                w = B * x + B1 * s1[k] + B2 * s2[k] + B3 * s3[k]
-                output[i, j0 + k] = w
-                s3[k] = s2[k]
-                s2[k] = s1[k]
-                s1[k] = w
+                for c in range(nc):
+                    x = image[i, j0 + k, c0 + c]
+                    w = B * x + B1 * s1[k, c] + B2 * s2[k, c] + B3 * s3[k, c]
+                    output[i, j0 + k, c0 + c] = w
+                    s3[k, c] = s2[k, c]
+                    s2[k, c] = s1[k, c]
+                    s1[k, c] = w
         for k in range(cs):
-            xn = output[n - 1, j0 + k]
-            s1[k] = xn
-            s2[k] = xn
-            s3[k] = xn
+            for c in range(nc):
+                xn = output[n - 1, j0 + k, c0 + c]
+                s1[k, c] = xn
+                s2[k, c] = xn
+                s3[k, c] = xn
         for i in range(n - 1, -1, -1):
             for k in range(cs):
-                x = output[i, j0 + k]
-                y = B * x + B1 * s1[k] + B2 * s2[k] + B3 * s3[k]
-                output[i, j0 + k] = y
-                s3[k] = s2[k]
-                s2[k] = s1[k]
-                s1[k] = y
+                for c in range(nc):
+                    x = output[i, j0 + k, c0 + c]
+                    y = B * x + B1 * s1[k, c] + B2 * s2[k, c] + B3 * s3[k, c]
+                    output[i, j0 + k, c0 + c] = y
+                    s3[k, c] = s2[k, c]
+                    s2[k, c] = s1[k, c]
+                    s1[k, c] = y
 
 
-def _gaussian_filter_2d_large(image, sigma):
+def _filter_large(image, output, c0, c1, sigma, truncate):
     if sigma <= 0.0:
-        return image.copy()
+        _copy_channels(image, output, c0, c1)
+        return
     if sigma < 0.5:
         # IIR coefficients are unstable below 0.5 — fall back to direct FIR.
-        return _gaussian_filter_2d_small(image, sigma, 3.0)
+        _filter_small(image, output, c0, c1, sigma, 3.0)
+        return
     B, B1, B2, B3 = _yvv_coeffs(float(sigma))
     tmp = np.empty_like(image)
-    output = np.empty_like(image)
-    _iir_horizontal(image, tmp, B, B1, B2, B3)
-    _iir_vertical(tmp, output, B, B1, B2, B3)
-    return output
+    _iir_horizontal(image, tmp, c0, c1, B, B1, B2, B3)
+    _iir_vertical(tmp, output, c0, c1, B, B1, B2, B3)
 
 
 # ---------------------------------------------------------------------------
@@ -230,17 +267,24 @@ def _gaussian_filter_2d_large(image, sigma):
 SMALL_SIGMA_MAX = 3.0
 
 
-def _dispatch_2d(image, sigma, truncate):
+def _filter_dispatch(image, output, c0, c1, sigma, truncate):
     s = float(sigma)
     if s >= SMALL_SIGMA_MAX:
-        return _gaussian_filter_2d_large(image, s)
-    return _gaussian_filter_2d_small(image, s, truncate)
+        _filter_large(image, output, c0, c1, s, truncate)
+    else:
+        _filter_small(image, output, c0, c1, s, truncate)
 
 
-def _apply_per_channel(image, sigma, truncate, filter_2d):
+def _apply_per_channel(image, sigma, truncate, filter_fn):
+    if is_gpu_array(image):
+        from spektrafilm.gpu import kernels as G
+        return G.gaussian_filter(image, sigma, truncate=truncate if truncate > 0 else 3.0)
     image = np.ascontiguousarray(image)
     if image.ndim == 2:
-        return filter_2d(image, sigma, truncate)
+        image3 = image[:, :, None]
+        output = np.empty_like(image3)
+        filter_fn(image3, output, 0, 1, float(np.ravel(sigma)[0]), truncate)
+        return output[:, :, 0]
     if image.ndim == 3:
         _, _, c = image.shape
         if np.ndim(sigma) == 0:
@@ -254,9 +298,14 @@ def _apply_per_channel(image, sigma, truncate, filter_2d):
                     )
                 )
         output = np.empty_like(image)
-        for ch in range(c):
-            ch_in = np.ascontiguousarray(image[:, :, ch])
-            output[:, :, ch] = filter_2d(ch_in, sigmas[ch], truncate)
+        # Group runs of channels that share a sigma into one sweep.
+        c0 = 0
+        while c0 < c:
+            c1 = c0 + 1
+            while c1 < c and sigmas[c1] == sigmas[c0]:
+                c1 += 1
+            filter_fn(image, output, c0, c1, float(sigmas[c0]), truncate)
+            c0 = c1
         return output
     raise ValueError("Unsupported image dimension: {}".format(image.ndim))
 
@@ -268,7 +317,7 @@ def fast_gaussian_filter(image, sigma, truncate=3.0):
     IIR (Young-van Vliet) for sigma >= 3. Pass truncate=4.0 for the
     SciPy-equivalent FIR kernel width on the small-sigma path.
     """
-    return _apply_per_channel(image, sigma, truncate, _dispatch_2d)
+    return _apply_per_channel(image, sigma, truncate, _filter_dispatch)
 
 
 def fast_gaussian_filter_small(image, sigma, truncate=3.0):
@@ -279,7 +328,7 @@ def fast_gaussian_filter_small(image, sigma, truncate=3.0):
     separable version. Quality matches a SciPy FIR Gaussian at the same
     truncate to within fastmath rounding.
     """
-    return _apply_per_channel(image, sigma, truncate, _gaussian_filter_2d_small)
+    return _apply_per_channel(image, sigma, truncate, _filter_small)
 
 
 def fast_gaussian_filter_large(image, sigma):
@@ -289,7 +338,51 @@ def fast_gaussian_filter_large(image, sigma):
     pixel regardless of sigma. Max error vs analytic Gaussian ~1e-3, with
     minor edge approximation from sample-replication boundary handling.
     """
-    return _apply_per_channel(image, sigma, 0.0, lambda img, s, _t: _gaussian_filter_2d_large(img, s))
+    return _apply_per_channel(image, sigma, 0.0, _filter_large)
+
+
+
+# ---------------------------------------------------------------------------
+# In-place per-channel linear combination: out = a[c] * out + b[c] * x.
+# Replaces chains of numpy temporaries (each a full read + write of a
+# multi-megapixel array) in the halation / coupler / exponential-filter
+# accumulations with a single fused pass.
+# ---------------------------------------------------------------------------
+
+@njit(parallel=True, cache=True)
+def _axpby_kernel(out, x, a, b):
+    n, m, c = out.shape
+    for i in prange(n):
+        for j in range(m):
+            for k in range(c):
+                out[i, j, k] = a[k] * out[i, j, k] + b[k] * x[i, j, k]
+
+
+def _per_channel(value, c):
+    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    if arr.size == 1:
+        return np.full(c, arr[0], dtype=np.float64)
+    if arr.size != c:
+        raise ValueError("coefficient length {} does not match channel count {}".format(arr.size, c))
+    return np.ascontiguousarray(arr)
+
+
+def axpby_inplace(out, x, a, b):
+    """out = a * out + b * x, per channel, in place. a and b are scalars or
+    length-C sequences. out must be a C-contiguous float64 array; x may be
+    the same array as out."""
+    if is_gpu_array(out):
+        from spektrafilm.gpu import kernels as G
+        return G.axpby_inplace(out, x, a, b)
+    if out.ndim == 2:
+        out3 = out[:, :, None]
+        x3 = np.ascontiguousarray(x)[:, :, None]
+    else:
+        out3 = out
+        x3 = np.ascontiguousarray(x)
+    c = out3.shape[2]
+    _axpby_kernel(out3, x3, _per_channel(a, c), _per_channel(b, c))
+    return out
 
 
 # Gaussian-mixture approximations of a 2D isotropic exponential PSF
@@ -334,9 +427,9 @@ def fast_exponential_filter(image, decay_constant, *, n_gaussians=3, truncate=3.
         sigma_k = sigma_ratio * decay_constant
         component = fast_gaussian_filter(image, sigma_k, truncate=truncate)
         if result is None:
-            result = amplitude * component
+            result = axpby_inplace(component, component, amplitude, 0.0)
         else:
-            result += amplitude * component
+            axpby_inplace(result, component, 1.0, amplitude)
     return result
 
 
@@ -350,6 +443,8 @@ def warmup_fast_gaussian_filter():
     fast_gaussian_filter(dummy3d, np.array([0.5, 1.0, 1.5]))
     fast_exponential_filter(dummy3d, 5.0)
     fast_exponential_filter(dummy3d, np.array([3.0, 5.0, 7.0]))
+    axpby_inplace(dummy3d.copy(), dummy3d, np.array([0.5, 0.5, 0.5]), 0.5)
+    axpby_inplace(dummy2d.copy(), dummy2d, 0.5, 0.5)
 
 
 if __name__ == '__main__':

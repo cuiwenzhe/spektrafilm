@@ -11,6 +11,8 @@ from spektrafilm.model.glare import add_glare
 from spektrafilm.model.illuminants import standard_illuminant
 from spektrafilm.utils.conversions import density_to_light
 from spektrafilm.utils.gamut_compression import compress_rgb
+from spektrafilm.utils.fast_math import pow10_scaled
+from spektrafilm.utils.fast_color import apply_matrix_3x3, encode_rgb_cctf, matrix_xyz_to_rgb_adapted
 
 
 class ScanningStage:
@@ -71,16 +73,15 @@ class ScanningStage:
             data_max=density_max,
             use_lut=use_lut,
         )
-        xyz = 10 ** log_xyz
+        xyz = pow10_scaled(log_xyz)
         xyz = self._color_reference_service.black_white_xyz_correction(xyz)
         illuminant_xyz = contract("k,kl->l", scan_illuminant, STANDARD_OBSERVER_CMFS[:]) / normalization
         illuminant_xy = colour.XYZ_to_xy(illuminant_xyz)
         xyz = add_glare(xyz, illuminant_xyz, glare)
-        rgb = colour.XYZ_to_RGB(
-            xyz,
-            colourspace=self._io.output_color_space,
-            apply_cctf_encoding=False,
-            illuminant=illuminant_xy,
+        # colour.XYZ_to_RGB(xyz, output_color_space, illuminant=illuminant_xy)
+        # as one cached 3x3 matrix applied by a numba kernel.
+        rgb = apply_matrix_3x3(
+            xyz, matrix_xyz_to_rgb_adapted(self._io.output_color_space, illuminant_xy)
         )
         # Output gamut compression. Compresses chromaticities the
         # simulation reached that fall outside the output primaries
@@ -129,13 +130,7 @@ class ScanningStage:
 
     def _apply_cctf_encoding(self, rgb: np.ndarray) -> np.ndarray:
         if self._io.output_cctf_encoding:
-            rgb = colour.RGB_to_RGB(
-                rgb,
-                self._io.output_color_space,
-                self._io.output_color_space,
-                apply_cctf_decoding=False,
-                apply_cctf_encoding=True,
-            )
+            rgb = encode_rgb_cctf(rgb, self._io.output_color_space)
         return rgb
 
 

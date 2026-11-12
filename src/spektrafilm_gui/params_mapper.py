@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 
 from spektrafilm_gui.state import GuiState
@@ -106,3 +107,11 @@ def _apply_settings(params: RuntimePhotoParams, state: GuiState) -> None:
     params.settings.use_scanner_lut = True
     params.settings.lut_resolution = 17
     params.settings.use_fast_stats = True
+    # Opt-in GPU / mixed-precision execution without a GUI control yet:
+    #   SPEKTRAFILM_DEVICE=cuda  SPEKTRAFILM_DTYPE=float32
+    device = os.environ.get('SPEKTRAFILM_DEVICE')
+    if device:
+        params.settings.device = device
+    dtype = os.environ.get('SPEKTRAFILM_DTYPE')
+    if dtype:
+        params.settings.compute_dtype = dtype

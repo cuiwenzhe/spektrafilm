@@ -5,6 +5,8 @@ from time import perf_counter
 
 import numpy as np
 
+from spektrafilm.utils.dtypes import is_gpu_array, resolve_compute_dtype
+
 from spektrafilm.runtime.services import (
     EnlargerService,
     ResizingService,
@@ -96,6 +98,10 @@ class SimulationPipeline:
         self._scanning_stage.timings = self.timings
         self._lut_service.timings = self.timings
 
+        self._compute_dtype = resolve_compute_dtype(getattr(self._params.settings, 'compute_dtype', 'float64'))
+        self._device = str(getattr(self._params.settings, 'device', 'cpu'))
+        if self._device not in ('cpu', 'cuda'):
+            raise ValueError(f"settings.device must be 'cpu' or 'cuda', got {self._device!r}")
         self._topology: list[Node] = self._build_topology()
 
     def process(self, image, *, inject: str | None = None, collect: str | None = None):
@@ -112,10 +118,15 @@ class SimulationPipeline:
         self.timings.clear()
         start = perf_counter()
         try:
-            return run_topology(
+            result = run_topology(
                 self._topology, inject, collect, image,
                 on_fire=self._record_node_timing,
             )
+            if is_gpu_array(result):
+                import cupy as cp
+                cp.cuda.Device().synchronize()
+                result = cp.asnumpy(result)
+            return result
         finally:
             self._last_elapsed_time = perf_counter() - start
 
@@ -171,25 +182,48 @@ class SimulationPipeline:
 
     # private methods
 
+    def _cast_output(self, fn):
+        """Wrap a stage callable so its output is stored in compute_dtype."""
+        dtype = self._compute_dtype
+        sync = self._device == 'cuda'
+        if dtype == np.float64 and not sync:
+            return fn
+        def wrapped(*args):
+            out = fn(*args)
+            if hasattr(out, 'dtype') and hasattr(out, 'astype') and out.dtype != dtype:
+                out = out.astype(dtype, copy=False)
+            if sync:
+                # kernel launches are asynchronous; wait so per-node timings
+                # measure the work, not the launch
+                import cupy as cp
+                cp.cuda.Device().synchronize()
+            return out
+        wrapped.__name__ = getattr(fn, '__name__', 'stage')
+        return wrapped
+
     def _build_topology(self) -> list[Node]:
         f, p, s = self._filming_stage, self._printing_stage, self._scanning_stage
+        c = self._cast_output
         common = [
-            Node((Tap.RGB_IN,),     (Tap.RGB_PRE,),    self._preprocess, "preprocess"),
-            Node((Tap.RGB_PRE,),    (Tap.LOG_E_FILM,), f.expose,         "filming.expose"),
-            Node((Tap.LOG_E_FILM,), (Tap.CMY_FILM,),   f.develop,        "filming.develop"),
+            Node((Tap.RGB_IN,),     (Tap.RGB_PRE,),    c(self._preprocess), "preprocess"),
+            Node((Tap.RGB_PRE,),    (Tap.LOG_E_FILM,), c(f.expose),      "filming.expose"),
+            Node((Tap.LOG_E_FILM,), (Tap.CMY_FILM,),   c(f.develop),     "filming.develop"),
         ]
         if self.io.scan_film:
             return common + [
-                Node((Tap.CMY_FILM,), (Tap.RGB_OUT,), s.scan, "scanning.scan_film"),
+                Node((Tap.CMY_FILM,), (Tap.RGB_OUT,), c(s.scan), "scanning.scan_film"),
             ]
         return common + [
-            Node((Tap.CMY_FILM,),    (Tap.LOG_E_PRINT,), p.expose,  "printing.expose"),
-            Node((Tap.LOG_E_PRINT,), (Tap.CMY_PRINT,),   p.develop, "printing.develop"),
-            Node((Tap.CMY_PRINT,),   (Tap.RGB_OUT,),     s.scan,    "scanning.scan_print"),
+            Node((Tap.CMY_FILM,),    (Tap.LOG_E_PRINT,), c(p.expose),  "printing.expose"),
+            Node((Tap.LOG_E_PRINT,), (Tap.CMY_PRINT,),   c(p.develop), "printing.develop"),
+            Node((Tap.CMY_PRINT,),   (Tap.RGB_OUT,),     c(s.scan),    "scanning.scan_print"),
         ]
 
     def _preprocess(self, image):
-        image = np.double(np.array(image)[:, :, 0:3])
+        image = np.asarray(image)[:, :, 0:3].astype(self._compute_dtype, copy=True)
+        if self._device == 'cuda':
+            import cupy as cp
+            image = cp.asarray(image)
         image = self._filming_stage.auto_exposure(image)
         image = self._resize_service.crop_and_rescale(image)
         return image
