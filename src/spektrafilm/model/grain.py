@@ -143,7 +143,7 @@ def add_micro_structure(density_cmy_out, micro_structure, pixel_size_um):
                                                         np.ones_like(density_cmy_out)*grain_micro_structure_sigma)
             # clumping = scipy.ndimage.gaussian_filter(clumping, (grain_micro_structure_blur_pixel,
             #                                                     grain_micro_structure_blur_pixel, 0))
-            clumping = fast_gaussian_filter(clumping, grain_micro_structure_blur_pixel)
+            clumping = fast_gaussian_filter(clumping, grain_micro_structure_blur_pixel, overwrite=True)
             density_cmy_out *= clumping
         else:
             density_cmy_out = as_image(density_cmy_out)
@@ -201,17 +201,24 @@ def apply_grain_to_density(density_cmy,
     return density_cmy_out
 
 
+def _is_deferred(density_cmy_layers):
+    # the GPU handle from interp_density_cmy_layers(..., deferred=True)
+    return hasattr(density_cmy_layers, 'materialize')
+
+
 def _apply_grain_layers_fast(density_cmy_layers, density_cmy_out,
                              density_max_layers, n_particles_per_pixel,
                              grain_uniformity, grain_blur_dye_clouds_um):
-    density_cmy_layers = as_image(density_cmy_layers)
+    on_gpu = _is_deferred(density_cmy_layers)
+    if not on_gpu:
+        density_cmy_layers = as_image(density_cmy_layers)
     density_max_layers = np.ascontiguousarray(density_max_layers, dtype=np.float64)
     n_particles_per_pixel = np.ascontiguousarray(n_particles_per_pixel, dtype=np.float64)
     uniformity = np.ascontiguousarray(grain_uniformity, dtype=np.float64)
     od_particle = density_max_layers / n_particles_per_pixel
     sigma_blur = grain_blur_dye_clouds_um * np.sqrt(od_particle)
     blur_is_identity = grain_blur_dye_clouds_um <= 0 or all(_dye_cloud_blur_is_identity(sg) for sg in sigma_blur.ravel())
-    if is_gpu_array(density_cmy_layers):
+    if on_gpu:
         from spektrafilm.gpu import kernels as G
         if blur_is_identity:
             density_cmy_out[...] = G.grain_layers(density_cmy_layers, density_max_layers, n_particles_per_pixel, uniformity)
@@ -221,7 +228,7 @@ def _apply_grain_layers_fast(density_cmy_layers, density_cmy_out,
                 grain = G.grain_layer_single(density_cmy_layers, sl, ch,
                                              density_max_layers[sl, ch], n_particles_per_pixel[sl, ch], uniformity[ch])
                 if not _dye_cloud_blur_is_identity(sigma_blur[sl, ch]):
-                    grain = fast_gaussian_filter(grain, float(sigma_blur[sl, ch]))
+                    grain = fast_gaussian_filter(grain, float(sigma_blur[sl, ch]), overwrite=True)
                 density_cmy_out[:, :, ch] += grain
         return
     if blur_is_identity:
@@ -273,8 +280,15 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
     else:
         seed = [0, 1, 2]
     
-    density_cmy_layers += like(density_min_layers, density_cmy_layers)
-    density_cmy_out = like(np.zeros(density_cmy_layers.shape[0:3], dtype=image_dtype(density_cmy_layers)), density_cmy_layers)
+    if _is_deferred(density_cmy_layers) and not use_fast_stats:
+        density_cmy_layers = density_cmy_layers.materialize()
+    if _is_deferred(density_cmy_layers):
+        import cupy as cp
+        density_cmy_layers += density_min_layers
+        density_cmy_out = cp.zeros(density_cmy_layers.shape[0:3], dtype=density_cmy_layers.dtype)
+    else:
+        density_cmy_layers += like(density_min_layers, density_cmy_layers)
+        density_cmy_out = like(np.zeros(density_cmy_layers.shape[0:3], dtype=image_dtype(density_cmy_layers)), density_cmy_layers)
     if use_fast_stats:
         _apply_grain_layers_fast(density_cmy_layers, density_cmy_out,
                                  density_max_layers, n_particles_per_pixel,
@@ -297,7 +311,7 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
     density_cmy_out -= like(np.asarray(density_min, dtype=float), density_cmy_out)
     if grain_blur>0:
         # density_cmy_out = scipy.ndimage.gaussian_filter(density_cmy_out, (grain_blur, grain_blur, 0))
-        density_cmy_out = fast_gaussian_filter(density_cmy_out, grain_blur)
+        density_cmy_out = fast_gaussian_filter(density_cmy_out, grain_blur, overwrite=True)
     return density_cmy_out
 
 
@@ -334,6 +348,7 @@ def apply_grain(
         density_curves,
         density_curves_layers,
         positive_film=profile_type == 'positive',
+        deferred=True,
     )
     density_max_layers = np.nanmax(density_curves_layers, axis=0)
     return apply_grain_to_density_layers(

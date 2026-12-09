@@ -70,9 +70,12 @@ def run_topology(
     ``on_fire`` is invoked as ``on_fire(node, elapsed_seconds)`` after each
     node fires; the dispatcher in :class:`SimulationPipeline` uses it to
     record per-node timings.
+
+    A tap is dropped from state once no later node reads it, so a full-size
+    intermediate lives only as long as the pipeline still needs it.
     """
     state: dict[str, Any] = {inject: image}
-    for node in topology:
+    for index, node in enumerate(topology):
         if all(k in state for k in node.reads):
             t0 = perf_counter()
             node.fire(state)
@@ -81,6 +84,9 @@ def run_topology(
                 on_fire(node, elapsed)
             if collect in state:
                 return state[collect]
+            still_read = {k for later in topology[index + 1:] for k in later.reads}
+            for k in [k for k in state if k not in still_read]:
+                del state[k]
     raise RuntimeError(
         f"no node path reaches tap {collect!r} from {inject!r}"
     )

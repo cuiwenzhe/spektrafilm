@@ -2,9 +2,15 @@ import numpy as np
 from opt_einsum import contract
 
 from spektrafilm.runtime.params_schema import DirCouplersParams
-from spektrafilm.utils.dtypes import like
+from spektrafilm.utils.dtypes import is_gpu_array, like
 from spektrafilm.utils.fast_color import apply_matrix_3x3
-from spektrafilm.utils.fast_gaussian_filter import axpby_inplace, fast_gaussian_filter, fast_exponential_filter
+from spektrafilm.utils.fast_gaussian_filter import (
+    axpby_inplace,
+    exponential_filter_terms,
+    fast_blur_chain,
+    fast_exponential_filter,
+    fast_gaussian_filter,
+)
 from spektrafilm.model.density_curves import interpolate_exposure_to_density
 
 def compute_density_curves_before_dir_couplers(density_curves, log_exposure, dir_couplers_matrix, positive=False):
@@ -105,6 +111,14 @@ def compute_exposure_correction_dir_couplers(log_raw, density_cmy, density_max,
     # also yields a C-contiguous result (opt_einsum returned a channel-major
     # layout that forced a copy in every downstream filter).
     log_raw_correction = apply_matrix_3x3(density_silver, np.asarray(dir_couplers_matrix, dtype=float).T)
+    del density_silver  # a full-size buffer the blurs below can reuse
+    if diffusion_size_pixel>0 and is_gpu_array(log_raw_correction):
+        # Same mixture as below, handed over as one chain so the GPU can
+        # evaluate the Gaussian and the exponential tail in a single pass.
+        terms = [(1.0 - diffusion_exp_tail_weight, diffusion_size_pixel)]
+        terms += exponential_filter_terms(diffusion_tail_size_pixel, diffusion_exp_tail_weight)
+        log_raw_correction = fast_blur_chain(log_raw_correction, [(0.0, terms)])
+        return axpby_inplace(log_raw_correction, log_raw, -1.0, 1.0)
     if diffusion_size_pixel>0:
         gaussian_part = fast_gaussian_filter(log_raw_correction, diffusion_size_pixel)
         tail_part = fast_exponential_filter(log_raw_correction, diffusion_tail_size_pixel)

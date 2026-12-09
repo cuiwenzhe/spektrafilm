@@ -305,7 +305,11 @@ def test_prepare_output_display_image_uses_imagecms_transform(monkeypatch) -> No
 
     monkeypatch.setattr(controller_module.ImageCms, 'get_display_profile', lambda: object())
     monkeypatch.setattr(controller_module.ImageCms, 'getProfileName', lambda profile: 'Studio Display ICC\x00')
-    monkeypatch.setattr(controller_module.colour, 'RGB_to_RGB', lambda *args, **kwargs: np.full((1, 1, 3), 0.5, dtype=np.float32))
+    monkeypatch.setattr(
+        controller_module.runtime,
+        'convert_to_display_preview_space',
+        lambda image_data, *, output_color_space: np.full((1, 1, 3), 0.5, dtype=np.float32),
+    )
     monkeypatch.setattr(controller_module.ImageCms, 'createProfile', lambda name: f'profile:{name}')
     monkeypatch.setattr(
         controller_module.PILImage,
@@ -357,7 +361,11 @@ def test_prepare_output_display_image_reports_transform_failure(monkeypatch) -> 
     image_data = np.array([[[0.2, 0.4, 0.6]]], dtype=np.float32)
 
     monkeypatch.setattr(controller_module.ImageCms, 'get_display_profile', lambda: object())
-    monkeypatch.setattr(controller_module.colour, 'RGB_to_RGB', lambda *args, **kwargs: np.full((1, 1, 3), 0.5, dtype=np.float32))
+    monkeypatch.setattr(
+        controller_module.runtime,
+        'convert_to_display_preview_space',
+        lambda image_data, *, output_color_space: np.full((1, 1, 3), 0.5, dtype=np.float32),
+    )
     monkeypatch.setattr(controller_module.ImageCms, 'createProfile', lambda name: f'profile:{name}')
     monkeypatch.setattr(controller_module.PILImage, 'fromarray', lambda array, mode='RGB': object())
 

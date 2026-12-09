@@ -85,236 +85,252 @@ def cam16_viewing_parameters(xyz_w: np.ndarray, L_A: float, Y_b: float) -> np.nd
     )
 
 
-@njit(inline="always", cache=True)
-def _spow(a, p):
-    # colour.algebra.spow: sign-preserving power.
-    if a > 0.0:
-        return a ** p
-    if a < 0.0:
-        return -((-a) ** p)
-    return 0.0
+def _make_cam16ucs_compress_pixel(f):
+    """Build the per-pixel CAM16-UCS compression for the float type ``f``.
 
+    The CPU kernel uses the float64 build; the CUDA kernels use the build
+    matching the image buffer, since most GPUs are several times slower in
+    double precision. Every constant goes through ``f``: a bare Python float
+    would promote the expression it appears in to float64.
+    """
+    ucs_c1 = f(_UCS_C1)
+    ucs_c2 = f(_UCS_C2)
+    epsilon = f(_EPSILON)
 
-@njit(inline="always", cache=True)
-def _sdiv(a, b):
-    # colour.algebra.sdiv in "Ignore Zero Conversion" mode: non-finite
-    # results (0/0, x/0) become 0.
-    if b == 0.0:
-        return 0.0
-    c = a / b
-    if not math.isfinite(c):
-        return 0.0
-    return c
+    @njit(inline="always", cache=True)
+    def _spow(a, p):
+        # colour.algebra.spow: sign-preserving power.
+        if a > f(0.0):
+            return a ** p
+        if a < f(0.0):
+            return -((-a) ** p)
+        return f(0.0)
 
+    @njit(inline="always", cache=True)
+    def _sdiv(a, b):
+        # colour.algebra.sdiv in "Ignore Zero Conversion" mode: non-finite
+        # results (0/0, x/0) become 0.
+        if b == f(0.0):
+            return f(0.0)
+        c = a / b
+        if not math.isfinite(c):
+            return f(0.0)
+        return c
 
-@njit(inline="always", cache=True)
-def _reinhard_knee(d, threshold, limit, power):
-    # Identity below threshold, smooth asymptote at limit above it.
-    if d > threshold:
-        scale = limit - threshold
-        x = (d - threshold) / scale
-        y = x / (1.0 + x ** power) ** (1.0 / power)
-        return threshold + scale * y
-    return d
+    @njit(inline="always", cache=True)
+    def _reinhard_knee(d, threshold, limit, power):
+        # Identity below threshold, smooth asymptote at limit above it.
+        if d > threshold:
+            scale = limit - threshold
+            x = (d - threshold) / scale
+            y = x / (f(1.0) + x ** power) ** (f(1.0) / power)
+            return threshold + scale * y
+        return d
 
+    @njit(inline="always", cache=True)
+    def _c_max_bilinear(L, h, L_grid0, L_grid1, n_L, h_grid0, h_step, n_h, table):
+        # Mirrors gamut_compression._c_max_lookup.
+        if L < L_grid0:
+            L = L_grid0
+        elif L > L_grid1:
+            L = L_grid1
+        h_idx = (h - h_grid0) / h_step
+        h_floor = math.floor(h_idx)
+        h_lo = int(h_floor) % n_h
+        h_hi = (h_lo + 1) % n_h
+        h_frac = h_idx - h_floor
 
-@njit(inline="always", cache=True)
-def _c_max_bilinear(L, h, L_grid0, L_grid1, n_L, h_grid0, h_step, n_h, table):
-    # Mirrors gamut_compression._c_max_lookup.
-    if L < L_grid0:
-        L = L_grid0
-    elif L > L_grid1:
-        L = L_grid1
-    h_idx = (h - h_grid0) / h_step
-    h_floor = math.floor(h_idx)
-    h_lo = int(h_floor) % n_h
-    h_hi = (h_lo + 1) % n_h
-    h_frac = h_idx - h_floor
+        L_idx = (L - L_grid0) / (L_grid1 - L_grid0) * f(n_L - 1)
+        L_lo = int(math.floor(L_idx))
+        if L_lo < 0:
+            L_lo = 0
+        elif L_lo > n_L - 2:
+            L_lo = n_L - 2
+        L_hi = L_lo + 1
+        L_frac = L_idx - f(L_lo)
 
-    L_idx = (L - L_grid0) / (L_grid1 - L_grid0) * (n_L - 1)
-    L_lo = int(math.floor(L_idx))
-    if L_lo < 0:
-        L_lo = 0
-    elif L_lo > n_L - 2:
-        L_lo = n_L - 2
-    L_hi = L_lo + 1
-    L_frac = L_idx - L_lo
-
-    v00 = table[L_lo, h_lo]
-    v01 = table[L_lo, h_hi]
-    v10 = table[L_hi, h_lo]
-    v11 = table[L_hi, h_hi]
-    return (
-        v00 * (1.0 - L_frac) * (1.0 - h_frac)
-        + v01 * (1.0 - L_frac) * h_frac
-        + v10 * L_frac * (1.0 - h_frac)
-        + v11 * L_frac * h_frac
-    )
-
-
-@njit(inline="always", cache=True, error_model="numpy")
-def _cam16ucs_compress_pixel(
-    r, g, b_,
-    m_rgb_to_xyz, m_xyz_to_rgb, m16, m16_inv,
-    vp,
-    Jp_white, light_on, light_t, light_l, light_p,
-    knee_t, knee_l, knee_p,
-    L_grid0, L_grid1, n_L, h_grid0, h_step, n_h, c_max_table,
-):
-    """CAM16-UCS gamut compression of one linear RGB pixel. Shared by the
-    CPU (prange) and CUDA kernels; returns the compressed (r, g, b)."""
-    D_R = vp[0]
-    D_G = vp[1]
-    D_B = vp[2]
-    F_L = vp[3]
-    N_bb = vp[4]
-    N_cb = vp[5]
-    z = vp[6]
-    n = vp[7]
-    c = vp[8]
-    N_c = vp[9]
-    A_w = vp[10]
-
-    cz = c * z
-    inv_cz = 1.0 / cz
-    chroma_scale = _spow(1.64 - 0.29 ** n, 0.73)
-    F_L_quarter = F_L ** 0.25
-    k_t = (50000.0 / 13.0) * N_c * N_cb
-    deg = 180.0 / math.pi
-    rad = math.pi / 180.0
-    inv_c2 = 1.0 / _UCS_C2
-
-    # RGB -> XYZ (domain 100).
-    X = (m_rgb_to_xyz[0, 0] * r + m_rgb_to_xyz[0, 1] * g + m_rgb_to_xyz[0, 2] * b_) * 100.0
-    Y = (m_rgb_to_xyz[1, 0] * r + m_rgb_to_xyz[1, 1] * g + m_rgb_to_xyz[1, 2] * b_) * 100.0
-    Z = (m_rgb_to_xyz[2, 0] * r + m_rgb_to_xyz[2, 1] * g + m_rgb_to_xyz[2, 2] * b_) * 100.0
-
-    # ---- CAM16 forward ----
-    R = m16[0, 0] * X + m16[0, 1] * Y + m16[0, 2] * Z
-    G = m16[1, 0] * X + m16[1, 1] * Y + m16[1, 2] * Z
-    B = m16[2, 0] * X + m16[2, 1] * Y + m16[2, 2] * Z
-
-    Rc = D_R * R
-    Gc = D_G * G
-    Bc = D_B * B
-
-    fR = (F_L * abs(Rc) / 100.0) ** 0.42
-    fG = (F_L * abs(Gc) / 100.0) ** 0.42
-    fB = (F_L * abs(Bc) / 100.0) ** 0.42
-    sR = 1.0 if Rc > 0.0 else (-1.0 if Rc < 0.0 else 0.0)
-    sG = 1.0 if Gc > 0.0 else (-1.0 if Gc < 0.0 else 0.0)
-    sB = 1.0 if Bc > 0.0 else (-1.0 if Bc < 0.0 else 0.0)
-    Ra = (400.0 * sR * fR) / (27.13 + fR) + 0.1
-    Ga = (400.0 * sG * fG) / (27.13 + fG) + 0.1
-    Ba = (400.0 * sB * fB) / (27.13 + fB) + 0.1
-
-    a = Ra - 12.0 * Ga / 11.0 + Ba / 11.0
-    bb = (Ra + Ga - 2.0 * Ba) / 9.0
-
-    h = (math.atan2(bb, a) * deg) % 360.0
-    e_t = 0.25 * (math.cos(2.0 + h * rad) + 3.8)
-
-    A = (2.0 * Ra + Ga + Ba / 20.0 - 0.305) * N_bb
-    J = 100.0 * _spow(_sdiv(A, A_w), cz)
-
-    t = k_t * _sdiv(e_t * math.sqrt(a * a + bb * bb), Ra + Ga + 21.0 * Ba / 20.0)
-    C = _spow(t, 0.9) * _spow(J / 100.0, 0.5) * chroma_scale
-    M = C * F_L_quarter
-
-    # ---- CAM16 -> UCS (Luo 2006 coefficients) ----
-    Jp = ((1.0 + 100.0 * _UCS_C1) * J) / (1.0 + _UCS_C1 * J)
-    Mp = inv_c2 * math.log1p(_UCS_C2 * M)
-    hr = h * rad
-    ap = Mp * math.cos(hr)
-    bp = Mp * math.sin(hr)
-
-    # ---- lightness roll-off ----
-    if light_on:
-        L_norm = Jp / Jp_white
-        Jp = _reinhard_knee(L_norm, light_t, light_l, light_p) * Jp_white
-
-    # ---- chroma knee against C_max(Jp, hp) ----
-    Cp = math.hypot(ap, bp)
-    hp = math.atan2(bp, ap)
-    Cp_max = _c_max_bilinear(Jp, hp, L_grid0, L_grid1, n_L, h_grid0, h_step, n_h, c_max_table)
-    if Cp_max < 1e-9:
-        Cp_max = 1e-9
-    d_norm = Cp / Cp_max
-    Cp_new = _reinhard_knee(d_norm, knee_t, knee_l, knee_p) * Cp_max
-    ap_new = Cp_new * math.cos(hp)
-    bp_new = Cp_new * math.sin(hp)
-
-    # ---- UCS -> CAM16 ----
-    J2 = -Jp / (_UCS_C1 * Jp - 1.0 - 100.0 * _UCS_C1)
-    Mp2 = math.hypot(ap_new, bp_new)
-    h2 = (math.atan2(bp_new, ap_new) * deg) % 360.0
-    M2 = math.expm1(Mp2 * _UCS_C2) / _UCS_C2
-
-    # ---- CAM16 inverse (from J, M, h) ----
-    C2 = M2 / F_L_quarter
-    J_prime = J2 if J2 > _EPSILON else _EPSILON
-    t2 = _spow(C2 / (math.sqrt(J_prime / 100.0) * chroma_scale), 1.0 / 0.9)
-    e_t2 = 0.25 * (math.cos(2.0 + h2 * rad) + 3.8)
-    A2 = A_w * _spow(J2 / 100.0, inv_cz)
-
-    P_1 = _sdiv(k_t * e_t2, t2)
-    P_2 = A2 / N_bb + 0.305
-    P_3 = 21.0 / 20.0
-
-    hr2 = h2 * rad
-    sin_hr = math.sin(hr2)
-    cos_hr = math.cos(hr2)
-    cos_hr_sin_hr = _sdiv(cos_hr, sin_hr)
-    sin_hr_cos_hr = _sdiv(sin_hr, cos_hr)
-    P_4 = _sdiv(P_1, sin_hr)
-    P_5 = _sdiv(P_1, cos_hr)
-    n_ = P_2 * (2.0 + P_3) * (460.0 / 1403.0)
-
-    if abs(sin_hr) >= abs(cos_hr):
-        b2 = n_ / (
-            P_4
-            + (2.0 + P_3) * (220.0 / 1403.0) * cos_hr_sin_hr
-            - (27.0 / 1403.0)
-            + P_3 * (6300.0 / 1403.0)
+        v00 = table[L_lo, h_lo]
+        v01 = table[L_lo, h_hi]
+        v10 = table[L_hi, h_lo]
+        v11 = table[L_hi, h_hi]
+        return (
+            v00 * (f(1.0) - L_frac) * (f(1.0) - h_frac)
+            + v01 * (f(1.0) - L_frac) * h_frac
+            + v10 * L_frac * (f(1.0) - h_frac)
+            + v11 * L_frac * h_frac
         )
-        a2 = b2 * cos_hr_sin_hr
-    else:
-        a2 = n_ / (
-            P_5
-            + (2.0 + P_3) * (220.0 / 1403.0)
-            - ((27.0 / 1403.0) - P_3 * (6300.0 / 1403.0)) * sin_hr_cos_hr
-        )
-        b2 = a2 * sin_hr_cos_hr
-    if t2 == 0.0:
-        a2 = 0.0
-        b2 = 0.0
 
-    Ra2 = (460.0 * P_2 + 451.0 * a2 + 288.0 * b2) / 1403.0
-    Ga2 = (460.0 * P_2 - 891.0 * a2 - 261.0 * b2) / 1403.0
-    Ba2 = (460.0 * P_2 - 220.0 * a2 - 6300.0 * b2) / 1403.0
+    @njit(inline="always", cache=True, error_model="numpy")
+    def _cam16ucs_compress_pixel(
+        r, g, b_,
+        m_rgb_to_xyz, m_xyz_to_rgb, m16, m16_inv,
+        vp,
+        Jp_white, light_on, light_t, light_l, light_p,
+        knee_t, knee_l, knee_p,
+        L_grid0, L_grid1, n_L, h_grid0, h_step, n_h, c_max_table,
+    ):
+        """CAM16-UCS gamut compression of one linear RGB pixel. Shared by the
+        CPU (prange) and CUDA kernels; returns the compressed (r, g, b).
+        Arrays and scalars must already be of type ``f``."""
+        D_R = vp[0]
+        D_G = vp[1]
+        D_B = vp[2]
+        F_L = vp[3]
+        N_bb = vp[4]
+        N_cb = vp[5]
+        z = vp[6]
+        n = vp[7]
+        c = vp[8]
+        N_c = vp[9]
+        A_w = vp[10]
 
-    dR = Ra2 - 0.1
-    dG = Ga2 - 0.1
-    dB = Ba2 - 0.1
-    sR2 = 1.0 if dR > 0.0 else (-1.0 if dR < 0.0 else 0.0)
-    sG2 = 1.0 if dG > 0.0 else (-1.0 if dG < 0.0 else 0.0)
-    sB2 = 1.0 if dB > 0.0 else (-1.0 if dB < 0.0 else 0.0)
-    Rc2 = sR2 * 100.0 / F_L * _spow((27.13 * abs(dR)) / (400.0 - abs(dR)), 1.0 / 0.42)
-    Gc2 = sG2 * 100.0 / F_L * _spow((27.13 * abs(dG)) / (400.0 - abs(dG)), 1.0 / 0.42)
-    Bc2 = sB2 * 100.0 / F_L * _spow((27.13 * abs(dB)) / (400.0 - abs(dB)), 1.0 / 0.42)
+        cz = c * z
+        inv_cz = f(1.0) / cz
+        chroma_scale = _spow(f(1.64) - f(0.29) ** n, f(0.73))
+        F_L_quarter = F_L ** f(0.25)
+        k_t = f(50000.0 / 13.0) * N_c * N_cb
+        deg = f(180.0 / math.pi)
+        rad = f(math.pi / 180.0)
+        inv_c2 = f(1.0) / ucs_c2
 
-    R2 = Rc2 / D_R
-    G2 = Gc2 / D_G
-    B2 = Bc2 / D_B
+        # RGB -> XYZ (domain 100).
+        X = (m_rgb_to_xyz[0, 0] * r + m_rgb_to_xyz[0, 1] * g + m_rgb_to_xyz[0, 2] * b_) * f(100.0)
+        Y = (m_rgb_to_xyz[1, 0] * r + m_rgb_to_xyz[1, 1] * g + m_rgb_to_xyz[1, 2] * b_) * f(100.0)
+        Z = (m_rgb_to_xyz[2, 0] * r + m_rgb_to_xyz[2, 1] * g + m_rgb_to_xyz[2, 2] * b_) * f(100.0)
 
-    X2 = (m16_inv[0, 0] * R2 + m16_inv[0, 1] * G2 + m16_inv[0, 2] * B2) / 100.0
-    Y2 = (m16_inv[1, 0] * R2 + m16_inv[1, 1] * G2 + m16_inv[1, 2] * B2) / 100.0
-    Z2 = (m16_inv[2, 0] * R2 + m16_inv[2, 1] * G2 + m16_inv[2, 2] * B2) / 100.0
+        # ---- CAM16 forward ----
+        R = m16[0, 0] * X + m16[0, 1] * Y + m16[0, 2] * Z
+        G = m16[1, 0] * X + m16[1, 1] * Y + m16[1, 2] * Z
+        B = m16[2, 0] * X + m16[2, 1] * Y + m16[2, 2] * Z
 
-    o0 = m_xyz_to_rgb[0, 0] * X2 + m_xyz_to_rgb[0, 1] * Y2 + m_xyz_to_rgb[0, 2] * Z2
-    o1 = m_xyz_to_rgb[1, 0] * X2 + m_xyz_to_rgb[1, 1] * Y2 + m_xyz_to_rgb[1, 2] * Z2
-    o2 = m_xyz_to_rgb[2, 0] * X2 + m_xyz_to_rgb[2, 1] * Y2 + m_xyz_to_rgb[2, 2] * Z2
-    return o0, o1, o2
+        Rc = D_R * R
+        Gc = D_G * G
+        Bc = D_B * B
+
+        fR = (F_L * abs(Rc) / f(100.0)) ** f(0.42)
+        fG = (F_L * abs(Gc) / f(100.0)) ** f(0.42)
+        fB = (F_L * abs(Bc) / f(100.0)) ** f(0.42)
+        sR = f(1.0) if Rc > f(0.0) else (f(-1.0) if Rc < f(0.0) else f(0.0))
+        sG = f(1.0) if Gc > f(0.0) else (f(-1.0) if Gc < f(0.0) else f(0.0))
+        sB = f(1.0) if Bc > f(0.0) else (f(-1.0) if Bc < f(0.0) else f(0.0))
+        Ra = (f(400.0) * sR * fR) / (f(27.13) + fR) + f(0.1)
+        Ga = (f(400.0) * sG * fG) / (f(27.13) + fG) + f(0.1)
+        Ba = (f(400.0) * sB * fB) / (f(27.13) + fB) + f(0.1)
+
+        a = Ra - f(12.0) * Ga / f(11.0) + Ba / f(11.0)
+        bb = (Ra + Ga - f(2.0) * Ba) / f(9.0)
+
+        h = (math.atan2(bb, a) * deg) % f(360.0)
+        e_t = f(0.25) * (math.cos(f(2.0) + h * rad) + f(3.8))
+
+        A = (f(2.0) * Ra + Ga + Ba / f(20.0) - f(0.305)) * N_bb
+        J = f(100.0) * _spow(_sdiv(A, A_w), cz)
+
+        t = k_t * _sdiv(e_t * math.sqrt(a * a + bb * bb), Ra + Ga + f(21.0) * Ba / f(20.0))
+        C = _spow(t, f(0.9)) * _spow(J / f(100.0), f(0.5)) * chroma_scale
+        M = C * F_L_quarter
+
+        # ---- CAM16 -> UCS (Luo 2006 coefficients) ----
+        Jp = ((f(1.0) + f(100.0) * ucs_c1) * J) / (f(1.0) + ucs_c1 * J)
+        Mp = inv_c2 * math.log1p(ucs_c2 * M)
+        hr = h * rad
+        ap = Mp * math.cos(hr)
+        bp = Mp * math.sin(hr)
+
+        # ---- lightness roll-off ----
+        if light_on:
+            L_norm = Jp / Jp_white
+            Jp = _reinhard_knee(L_norm, light_t, light_l, light_p) * Jp_white
+
+        # ---- chroma knee against C_max(Jp, hp) ----
+        Cp = math.hypot(ap, bp)
+        hp = math.atan2(bp, ap)
+        Cp_max = _c_max_bilinear(Jp, hp, L_grid0, L_grid1, n_L, h_grid0, h_step, n_h, c_max_table)
+        if Cp_max < f(1e-9):
+            Cp_max = f(1e-9)
+        d_norm = Cp / Cp_max
+        Cp_new = _reinhard_knee(d_norm, knee_t, knee_l, knee_p) * Cp_max
+        ap_new = Cp_new * math.cos(hp)
+        bp_new = Cp_new * math.sin(hp)
+
+        # ---- UCS -> CAM16 ----
+        J2 = -Jp / (ucs_c1 * Jp - f(1.0) - f(100.0) * ucs_c1)
+        Mp2 = math.hypot(ap_new, bp_new)
+        h2 = (math.atan2(bp_new, ap_new) * deg) % f(360.0)
+        M2 = math.expm1(Mp2 * ucs_c2) / ucs_c2
+
+        # ---- CAM16 inverse (from J, M, h) ----
+        C2 = M2 / F_L_quarter
+        J_prime = J2 if J2 > epsilon else epsilon
+        t2 = _spow(C2 / (math.sqrt(J_prime / f(100.0)) * chroma_scale), f(1.0 / 0.9))
+        e_t2 = f(0.25) * (math.cos(f(2.0) + h2 * rad) + f(3.8))
+        A2 = A_w * _spow(J2 / f(100.0), inv_cz)
+
+        P_1 = _sdiv(k_t * e_t2, t2)
+        P_2 = A2 / N_bb + f(0.305)
+        P_3 = f(21.0 / 20.0)
+
+        hr2 = h2 * rad
+        sin_hr = math.sin(hr2)
+        cos_hr = math.cos(hr2)
+        cos_hr_sin_hr = _sdiv(cos_hr, sin_hr)
+        sin_hr_cos_hr = _sdiv(sin_hr, cos_hr)
+        P_4 = _sdiv(P_1, sin_hr)
+        P_5 = _sdiv(P_1, cos_hr)
+        n_ = P_2 * (f(2.0) + P_3) * f(460.0 / 1403.0)
+
+        if abs(sin_hr) >= abs(cos_hr):
+            b2 = n_ / (
+                P_4
+                + (f(2.0) + P_3) * f(220.0 / 1403.0) * cos_hr_sin_hr
+                - f(27.0 / 1403.0)
+                + P_3 * f(6300.0 / 1403.0)
+            )
+            a2 = b2 * cos_hr_sin_hr
+        else:
+            a2 = n_ / (
+                P_5
+                + (f(2.0) + P_3) * f(220.0 / 1403.0)
+                - (f(27.0 / 1403.0) - P_3 * f(6300.0 / 1403.0)) * sin_hr_cos_hr
+            )
+            b2 = a2 * sin_hr_cos_hr
+        if t2 == f(0.0):
+            a2 = f(0.0)
+            b2 = f(0.0)
+
+        Ra2 = (f(460.0) * P_2 + f(451.0) * a2 + f(288.0) * b2) / f(1403.0)
+        Ga2 = (f(460.0) * P_2 - f(891.0) * a2 - f(261.0) * b2) / f(1403.0)
+        Ba2 = (f(460.0) * P_2 - f(220.0) * a2 - f(6300.0) * b2) / f(1403.0)
+
+        dR = Ra2 - f(0.1)
+        dG = Ga2 - f(0.1)
+        dB = Ba2 - f(0.1)
+        sR2 = f(1.0) if dR > f(0.0) else (f(-1.0) if dR < f(0.0) else f(0.0))
+        sG2 = f(1.0) if dG > f(0.0) else (f(-1.0) if dG < f(0.0) else f(0.0))
+        sB2 = f(1.0) if dB > f(0.0) else (f(-1.0) if dB < f(0.0) else f(0.0))
+        Rc2 = sR2 * f(100.0) / F_L * _spow((f(27.13) * abs(dR)) / (f(400.0) - abs(dR)), f(1.0 / 0.42))
+        Gc2 = sG2 * f(100.0) / F_L * _spow((f(27.13) * abs(dG)) / (f(400.0) - abs(dG)), f(1.0 / 0.42))
+        Bc2 = sB2 * f(100.0) / F_L * _spow((f(27.13) * abs(dB)) / (f(400.0) - abs(dB)), f(1.0 / 0.42))
+
+        R2 = Rc2 / D_R
+        G2 = Gc2 / D_G
+        B2 = Bc2 / D_B
+
+        X2 = (m16_inv[0, 0] * R2 + m16_inv[0, 1] * G2 + m16_inv[0, 2] * B2) / f(100.0)
+        Y2 = (m16_inv[1, 0] * R2 + m16_inv[1, 1] * G2 + m16_inv[1, 2] * B2) / f(100.0)
+        Z2 = (m16_inv[2, 0] * R2 + m16_inv[2, 1] * G2 + m16_inv[2, 2] * B2) / f(100.0)
+
+        o0 = m_xyz_to_rgb[0, 0] * X2 + m_xyz_to_rgb[0, 1] * Y2 + m_xyz_to_rgb[0, 2] * Z2
+        o1 = m_xyz_to_rgb[1, 0] * X2 + m_xyz_to_rgb[1, 1] * Y2 + m_xyz_to_rgb[1, 2] * Z2
+        o2 = m_xyz_to_rgb[2, 0] * X2 + m_xyz_to_rgb[2, 1] * Y2 + m_xyz_to_rgb[2, 2] * Z2
+        return o0, o1, o2
+
+    return _cam16ucs_compress_pixel
+
+
+_cam16ucs_compress_pixel = _make_cam16ucs_compress_pixel(np.float64)
+# The CUDA backend picks the build matching its buffers.
+_cam16ucs_compress_pixel_float32 = _make_cam16ucs_compress_pixel(np.float32)
 
 
 @njit(parallel=True, cache=True, error_model="numpy")

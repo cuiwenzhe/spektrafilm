@@ -1,6 +1,13 @@
 import numpy as np
 import scipy.ndimage
-from spektrafilm.utils.fast_gaussian_filter import axpby_inplace, fast_exponential_filter, fast_gaussian_filter
+from spektrafilm.utils.dtypes import is_gpu_array
+from spektrafilm.utils.fast_gaussian_filter import (
+    axpby_inplace,
+    exponential_filter_terms,
+    fast_blur_chain,
+    fast_exponential_filter,
+    fast_gaussian_filter,
+)
 from spektrafilm.utils.numba_boost_hightlights import boost_highlights
 
 def apply_unsharp_mask(image, sigma=0.0, amount=0.0):
@@ -49,14 +56,7 @@ def apply_halation_um(raw, halation, pixel_size_um):
     w_s = np.asarray(halation.scatter_tail_weight, dtype=np.float64)
     sigma_c_px = np.asarray(halation.scatter_core_um, dtype=np.float64) * s_scale / pixel_size_um
     lambda_t_px = np.asarray(halation.scatter_tail_um, dtype=np.float64) * s_scale / pixel_size_um
-    if s_amount > 0 and (np.any(sigma_c_px > 0) or np.any(lambda_t_px > 0)):
-        core = fast_gaussian_filter(raw, np.maximum(sigma_c_px, 1e-6))
-        tail = fast_exponential_filter(raw, np.maximum(lambda_t_px, 1e-6))
-        # scattered = (1 - w_s) * core + w_s * tail, accumulated in place
-        axpby_inplace(core, tail, 1.0 - w_s, w_s)
-        # raw = (1 - s) * raw + s * scattered  (never mutates the caller's raw)
-        axpby_inplace(core, raw, s_amount, 1.0 - s_amount)
-        raw = core
+    scatter_active = s_amount > 0 and (np.any(sigma_c_px > 0) or np.any(lambda_t_px > 0))
 
     # 2. Halation pass — additive multi-bounce sum scaled by halation_amount:
     #    E2 = E1 + halation_amount * Σ_{k=1..N} a_k * G(sigma_h * sqrt(k)) * E1
@@ -68,9 +68,40 @@ def apply_halation_um(raw, halation, pixel_size_um):
     sigma_h_px = np.asarray(halation.halation_first_sigma_um, dtype=np.float64) * h_scale / pixel_size_um
     N = int(halation.halation_n_bounces)
     rho = float(halation.halation_bounce_decay)
-    if N >= 1 and np.any(a_tot > 0) and np.any(sigma_h_px > 0):
+    halation_active = N >= 1 and np.any(a_tot > 0) and np.any(sigma_h_px > 0)
+    if halation_active:
         decay = np.array([rho ** (k - 1) for k in range(1, N + 1)], dtype=np.float64)
         decay /= decay.sum()
+
+    if is_gpu_array(raw):
+        # Both passes are linear, so they are handed over as one blur chain
+        # and the GPU applies all the Gaussians together.
+        stages = []
+        if scatter_active:
+            terms = [(s_amount * (1.0 - w_s), np.maximum(sigma_c_px, 1e-6))]
+            terms += exponential_filter_terms(np.maximum(lambda_t_px, 1e-6), s_amount * w_s)
+            stages.append((1.0 - s_amount, terms))
+        if halation_active:
+            if halation.halation_renormalize:
+                identity, gain = 1.0 / (1.0 + a_tot), a_tot / (1.0 + a_tot)
+            else:
+                identity, gain = 1.0, a_tot
+            stages.append((identity, [
+                (gain * wk, np.maximum(sigma_h_px * np.sqrt(k), 1e-6))
+                for k, wk in zip(range(1, N + 1), decay)
+            ]))
+        return fast_blur_chain(raw, stages) if stages else raw
+
+    if scatter_active:
+        core = fast_gaussian_filter(raw, np.maximum(sigma_c_px, 1e-6))
+        tail = fast_exponential_filter(raw, np.maximum(lambda_t_px, 1e-6))
+        # scattered = (1 - w_s) * core + w_s * tail, accumulated in place
+        axpby_inplace(core, tail, 1.0 - w_s, w_s)
+        # raw = (1 - s) * raw + s * scattered  (never mutates the caller's raw)
+        axpby_inplace(core, raw, s_amount, 1.0 - s_amount)
+        raw = core
+
+    if halation_active:
         halation_blur = None
         for k, wk in zip(range(1, N + 1), decay):
             sigma_k_px = np.maximum(sigma_h_px * np.sqrt(k), 1e-6)

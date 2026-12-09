@@ -275,10 +275,10 @@ def _filter_dispatch(image, output, c0, c1, sigma, truncate):
         _filter_small(image, output, c0, c1, s, truncate)
 
 
-def _apply_per_channel(image, sigma, truncate, filter_fn):
+def _apply_per_channel(image, sigma, truncate, filter_fn, overwrite=False):
     if is_gpu_array(image):
         from spektrafilm.gpu import kernels as G
-        return G.gaussian_filter(image, sigma, truncate=truncate if truncate > 0 else 3.0)
+        return G.gaussian_filter(image, sigma, truncate=truncate if truncate > 0 else 3.0, overwrite=overwrite)
     image = np.ascontiguousarray(image)
     if image.ndim == 2:
         image3 = image[:, :, None]
@@ -310,14 +310,18 @@ def _apply_per_channel(image, sigma, truncate, filter_fn):
     raise ValueError("Unsupported image dimension: {}".format(image.ndim))
 
 
-def fast_gaussian_filter(image, sigma, truncate=3.0):
+def fast_gaussian_filter(image, sigma, truncate=3.0, overwrite=False):
     """Per-channel 2D Gaussian filter (mode='reflect').
 
     Auto-dispatches by sigma: small-sigma fused FIR for sigma < 3, recursive
     IIR (Young-van Vliet) for sigma >= 3. Pass truncate=4.0 for the
     SciPy-equivalent FIR kernel width on the small-sigma path.
+
+    With overwrite=True the caller gives up `image`: the result may reuse its
+    memory (the GPU backend does, saving a full-size buffer) and its contents
+    are undefined afterwards.
     """
-    return _apply_per_channel(image, sigma, truncate, _filter_dispatch)
+    return _apply_per_channel(image, sigma, truncate, _filter_dispatch, overwrite)
 
 
 def fast_gaussian_filter_small(image, sigma, truncate=3.0):
@@ -422,6 +426,13 @@ def fast_exponential_filter(image, decay_constant, *, n_gaussians=3, truncate=3.
     fit = _EXPONENTIAL_GAUSSIAN_FITS[n_gaussians]
     decay_constant = np.asarray(decay_constant, dtype=np.float64)
 
+    if is_gpu_array(image):
+        return fast_blur_chain(
+            image,
+            [(0.0, exponential_filter_terms(decay_constant, n_gaussians=n_gaussians))],
+            truncate=truncate,
+        )
+
     result = None
     for amplitude, sigma_ratio in fit:
         sigma_k = sigma_ratio * decay_constant
@@ -431,6 +442,58 @@ def fast_exponential_filter(image, decay_constant, *, n_gaussians=3, truncate=3.
         else:
             axpby_inplace(result, component, 1.0, amplitude)
     return result
+
+
+def exponential_filter_terms(decay_constant, weight=1.0, *, n_gaussians=3):
+    """The Gaussian mixture behind `fast_exponential_filter`, as blur-chain terms.
+
+    Returns a list of (coefficient, sigma) pairs, the coefficients scaled by
+    `weight`. `decay_constant` and `weight` are scalars or per-channel arrays.
+    """
+    if n_gaussians not in _EXPONENTIAL_GAUSSIAN_FITS:
+        raise ValueError(
+            f"No hardcoded fit for n_gaussians={n_gaussians}; "
+            f"available: {sorted(_EXPONENTIAL_GAUSSIAN_FITS)}"
+        )
+    decay_constant = np.asarray(decay_constant, dtype=np.float64)
+    weight = np.asarray(weight, dtype=np.float64)
+    return [
+        (weight * amplitude, sigma_ratio * decay_constant)
+        for amplitude, sigma_ratio in _EXPONENTIAL_GAUSSIAN_FITS[n_gaussians]
+    ]
+
+
+def fast_blur_chain(image, stages, truncate=3.0):
+    """Apply a chain of Gaussian-mixture stages to an (H, W) or (H, W, C) image.
+
+    `stages` is a sequence of `(identity, terms)` and each stage computes
+
+        y = identity * x + sum(coef * G(sigma) x for coef, sigma in terms)
+
+    on the output of the previous one, where G is `fast_gaussian_filter` and
+    identity, coef and sigma are scalars or per-channel sequences. A new array
+    is returned; `image` is left untouched.
+
+    On the GPU the chain is evaluated as a whole: every stage is linear, so the
+    backend can apply all of them as a single transfer function between one
+    FFT pair when that is cheaper than filtering Gaussian by Gaussian.
+    """
+    if is_gpu_array(image):
+        from spektrafilm.gpu import kernels as G
+        return G.blur_chain(image, stages, truncate=truncate if truncate > 0 else 3.0)
+    x = np.ascontiguousarray(image)
+    for identity, terms in stages:
+        acc = None
+        for coef, sigma in terms:
+            component = fast_gaussian_filter(x, sigma, truncate=truncate)
+            if acc is None:
+                acc = axpby_inplace(component, x, coef, identity)
+            else:
+                axpby_inplace(acc, component, 1.0, coef)
+        if acc is None:
+            acc = axpby_inplace(x.copy(), x, identity, 0.0)
+        x = acc
+    return x
 
 
 def warmup_fast_gaussian_filter():

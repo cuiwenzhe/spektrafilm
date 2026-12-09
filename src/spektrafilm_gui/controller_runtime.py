@@ -155,6 +155,27 @@ def prepare_input_color_preview_image(
     return np.asarray(np.clip(srgb_preview, 0.0, 1.0), dtype=np.float32)
 
 
+def convert_to_display_preview_space(image_data: np.ndarray, *, output_color_space: str) -> np.ndarray:
+    """Encoded RGB in `output_color_space` -> encoded RGB in the display preview space.
+
+    On a full-resolution scan colour.RGB_to_RGB costs more than the simulation
+    itself, so this goes through the fused kernels in fast_color. An image that
+    is already in the preview space needs no conversion and is returned as is.
+    """
+    if output_color_space == DISPLAY_PREVIEW_COLOR_SPACE:
+        return image_data
+    # imported here to keep numba out of the GUI import path
+    from spektrafilm.utils.fast_color import rgb_to_rgb
+
+    return rgb_to_rgb(
+        image_data,
+        output_color_space,
+        DISPLAY_PREVIEW_COLOR_SPACE,
+        apply_cctf_decoding=True,
+        apply_cctf_encoding=True,
+    )
+
+
 def apply_display_transform(
     image_data: np.ndarray,
     *,
@@ -163,17 +184,12 @@ def apply_display_transform(
     imagecms_module: Any,
     pil_image_module: Any,
 ) -> tuple[np.ndarray, str]:
+    del colour_module  # the conversion below runs on the fused fast_color kernels
     display_profile, profile_name = display_profile_details(imagecms_module=imagecms_module)
     if display_profile is None:
         return np.uint8(np.clip(image_data, 0.0, 1.0) * 255), 'Display transform: no display profile, using raw preview'
 
-    srgb_preview = colour_module.RGB_to_RGB(
-        image_data,
-        output_color_space,
-        DISPLAY_PREVIEW_COLOR_SPACE,
-        apply_cctf_decoding=True,
-        apply_cctf_encoding=True,
-    )
+    srgb_preview = convert_to_display_preview_space(image_data, output_color_space=output_color_space)
     srgb_preview_uint8 = np.uint8(np.clip(srgb_preview, 0.0, 1.0) * 255)
     source_profile = imagecms_module.createProfile(DISPLAY_PREVIEW_COLOR_SPACE)
     source_image = pil_image_module.fromarray(srgb_preview_uint8, mode='RGB')
@@ -193,9 +209,13 @@ def prepare_output_display_image(
 ) -> tuple[np.ndarray, str]:
     del padding_pixels
     normalized_image = normalized_image_data(np.asarray(image_data)[..., :3])
-    preview_image = np.uint8(np.clip(normalized_image, 0.0, 1.0) * 255)
+
+    def raw_preview() -> np.ndarray:
+        # only built when it is the image shown: a full-size pass of its own
+        return np.uint8(np.clip(normalized_image, 0.0, 1.0) * 255)
+
     if not use_display_transform:
-        return preview_image, display_transform_status_message(False, imagecms_module=imagecms_module)
+        return raw_preview(), display_transform_status_message(False, imagecms_module=imagecms_module)
     try:
         transformed_image, status = apply_display_transform(
             normalized_image,
@@ -206,7 +226,7 @@ def prepare_output_display_image(
         )
         return transformed_image, status
     except (OSError, ValueError, TypeError, imagecms_module.PyCMSError):
-        return preview_image, 'Display transform: transform failed, using raw preview'
+        return raw_preview(), 'Display transform: transform failed, using raw preview'
 
 
 def execute_simulation_request(

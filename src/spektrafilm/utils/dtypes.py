@@ -1,9 +1,12 @@
 """Image buffer dtype helpers.
 
 The pipeline stores full-size image buffers either as float64 (default) or
-float32 (``settings.compute_dtype = "float32"``). Kernels keep their
+float32 (``settings.compute_dtype = "float32"``). The CPU kernels keep their
 arithmetic in float64 and only round when storing, so float32 costs one
-24-bit rounding per stage boundary while halving memory traffic.
+24-bit rounding per stage boundary while halving memory traffic. The CUDA
+kernels calculate in the precision of the buffer instead (see
+``spektrafilm.gpu.kernels``): double precision is several times slower than
+single on most GPUs.
 """
 from __future__ import annotations
 

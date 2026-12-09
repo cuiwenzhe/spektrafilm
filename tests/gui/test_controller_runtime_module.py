@@ -85,6 +85,40 @@ def test_prepare_input_color_preview_image_converts_to_srgb_float_preview() -> N
     assert captured['call']['apply_cctf_encoding'] is True
 
 
+def test_convert_to_display_preview_space_returns_preview_space_image_untouched(monkeypatch) -> None:
+    from spektrafilm.utils import fast_color
+
+    def fail_rgb_to_rgb(*args, **kwargs):
+        raise AssertionError('no conversion is needed for an image already in the preview space')
+
+    monkeypatch.setattr(fast_color, 'rgb_to_rgb', fail_rgb_to_rgb)
+    image = np.random.default_rng(0).random((3, 4, 3)).astype(np.float32)
+
+    converted = runtime_module.convert_to_display_preview_space(
+        image,
+        output_color_space=runtime_module.DISPLAY_PREVIEW_COLOR_SPACE,
+    )
+
+    assert converted is image
+
+
+def test_convert_to_display_preview_space_matches_colour_for_other_spaces() -> None:
+    import colour
+
+    image = np.random.default_rng(1).random((5, 7, 3)).astype(np.float32)
+
+    converted = runtime_module.convert_to_display_preview_space(image, output_color_space='Display P3')
+
+    expected = colour.RGB_to_RGB(
+        image,
+        'Display P3',
+        runtime_module.DISPLAY_PREVIEW_COLOR_SPACE,
+        apply_cctf_decoding=True,
+        apply_cctf_encoding=True,
+    )
+    np.testing.assert_allclose(converted, expected, atol=1e-12)
+
+
 def _capture_preview_result(captured: dict[str, object], image: np.ndarray, **kwargs):
     captured['display_args'] = {'image': image.copy(), **kwargs}
     return np.full((6, 6, 3), 99, dtype=np.uint8), 'Display transform: active'

@@ -68,7 +68,13 @@ def _interp_layers_kernel(density_cmy, x_axis, y_layers, sign, out):
                         out[i, j, sl, c] = y0 + t * (y_layers[low + 1, sl, c] - y0)
 
 
-def interp_density_cmy_layers(density_cmy, density_curves, density_curves_layers, positive_film=False):
+def interp_density_cmy_layers(density_cmy, density_curves, density_curves_layers, positive_film=False, deferred=False):
+    """Split densities into their sublayers: (H, W, 3) -> (H, W, sublayer, 3).
+
+    With `deferred` a GPU image yields a `SublayerDensities` handle in place
+    of the array, for the grain kernels to evaluate pixel by pixel; the array
+    is as large as all the sublayers together.
+    """
     density_cmy = as_image(density_cmy)
     x_axis = np.ascontiguousarray(density_curves, dtype=np.float64)
     y_layers = np.ascontiguousarray(density_curves_layers, dtype=np.float64)
@@ -77,7 +83,8 @@ def interp_density_cmy_layers(density_cmy, density_curves, density_curves_layers
         x_axis = -x_axis
     if is_gpu_array(density_cmy):
         from spektrafilm.gpu import kernels as G
-        return G.interp_density_cmy_layers(density_cmy, x_axis, y_layers, sign)
+        layers = G.SublayerDensities(density_cmy, x_axis, y_layers, sign)
+        return layers if deferred else layers.materialize()
     density_cmy_layers = np.empty((density_cmy.shape[0], density_cmy.shape[1], y_layers.shape[1], 3), dtype=density_cmy.dtype) # x,y,layer,rgb
     _interp_layers_kernel(density_cmy, x_axis, y_layers, sign, density_cmy_layers)
     return density_cmy_layers

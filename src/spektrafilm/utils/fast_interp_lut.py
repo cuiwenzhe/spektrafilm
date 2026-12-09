@@ -318,46 +318,32 @@ def _warn_if_lut_not_monotonic_3d(
     axis_labels = ('r', 'g', 'b')
     channel_labels = ('out_r', 'out_g', 'out_b')
 
-    def iter_channel_lines(axis_index, channel_index):
-        if axis_index == 0:
-            for j in range(lut.shape[1]):
-                for k in range(lut.shape[2]):
-                    yield (j, k), lut[:, j, k, channel_index]
-        elif axis_index == 1:
-            for i in range(lut.shape[0]):
-                for k in range(lut.shape[2]):
-                    yield (i, k), lut[i, :, k, channel_index]
-        else:
-            for i in range(lut.shape[0]):
-                for j in range(lut.shape[1]):
-                    yield (i, j), lut[i, j, :, channel_index]
-
+    # This runs on every LUT application, so all lines along one axis are
+    # reduced at once instead of looping over them in Python.
     for axis_index, axis_label in enumerate(axis_labels):
+        gradients = np.diff(lut, axis=axis_index)
+        # Shape (n, n, 3): the two remaining LUT axes in order, then the channel.
+        max_gradients = gradients.max(axis=axis_index)
+        min_gradients = gradients.min(axis=axis_index)
+        # A line violates monotonicity only when it has both a significant
+        # positive and a significant negative step.
+        mixed = (max_gradients > atol) & (min_gradients < -atol)
+        violations = np.where(mixed, np.minimum(max_gradients, -min_gradients), 0.0)
+
         for channel_index, channel_label in enumerate(channel_labels):
-            worst_violation = 0.0
-            worst_min_gradient = 0.0
-            worst_max_gradient = 0.0
-            worst_line_index = None
-
-            for line_index, line in iter_channel_lines(axis_index, channel_index):
-                line_gradients = np.diff(line)
-                max_gradient = float(np.max(line_gradients))
-                min_gradient = float(np.min(line_gradients))
-
-                if max_gradient <= atol or min_gradient >= -atol:
-                    continue
-
-                violation = min(max_gradient, -min_gradient)
-                if violation <= worst_violation:
-                    continue
-
-                worst_violation = violation
-                worst_min_gradient = min_gradient
-                worst_max_gradient = max_gradient
-                worst_line_index = line_index
+            channel_violations = violations[..., channel_index]
+            # argmax keeps the first line that reaches the worst violation.
+            worst_line_index = tuple(
+                int(index)
+                for index in np.unravel_index(int(np.argmax(channel_violations)), channel_violations.shape)
+            )
+            worst_violation = float(channel_violations[worst_line_index])
 
             if worst_violation <= max_violation_tol:
                 continue
+
+            worst_min_gradient = float(min_gradients[worst_line_index + (channel_index,)])
+            worst_max_gradient = float(max_gradients[worst_line_index + (channel_index,)])
 
             warnings.warn(
                 f'3D LUT is not monotone for {channel_label} along {axis_label} axis '

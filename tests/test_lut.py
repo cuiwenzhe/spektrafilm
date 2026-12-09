@@ -202,6 +202,26 @@ def test_apply_lut_pchip_3d_warns_for_non_monotone_line():
     assert output.shape == image.shape
     assert any('3D LUT is not monotone' in str(w.message) for w in caught)
 
+def test_apply_lut_pchip_3d_warning_names_the_worst_line():
+    lut_size = 5
+    lut_axis = np.linspace(0.0, 1.0, lut_size, dtype=np.float64)
+    lut = np.stack(np.meshgrid(lut_axis, lut_axis, lut_axis, indexing='ij'), axis=-1)
+    # out_g is flat along r, so a single bump makes exactly one r-line non monotone;
+    # a smaller bump on an earlier line must not be the one reported.
+    lut[2, 1, 3, 1] += 0.5
+    lut[2, 0, 2, 1] += 0.25
+    image = np.full((2, 2, 3), 0.5, dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        apply_lut_pchip_3d(lut, image)
+
+    messages = [str(w.message) for w in caught]
+    assert len(messages) == 1
+    assert 'not monotone for out_g along r axis at line (1, 3)' in messages[0]
+    assert 'min gradient=-5.000e-01, max gradient=5.000e-01' in messages[0]
+
+
 def test_compute_with_lut_rejects_invalid_input_range():
     data = np.zeros((1, 1, 3), dtype=np.float64)
 

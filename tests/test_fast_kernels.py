@@ -10,6 +10,7 @@ from spektrafilm.utils.fast_color import (
     encode_rgb_cctf,
     matrix_rgb_to_xyz_adapted,
     matrix_xyz_to_rgb_adapted,
+    rgb_to_rgb,
 )
 from spektrafilm.utils.fast_gaussian_filter import fast_exponential_filter, fast_gaussian_filter
 from spektrafilm.utils.fast_stats import fast_binomial
@@ -112,6 +113,23 @@ class TestFastColor:
                                              apply_cctf_decoding=False, apply_cctf_encoding=True)
         encoded_actual = encode_rgb_cctf(np.abs(expected), color_space)
         np.testing.assert_allclose(encoded_actual, encoded_expected, atol=1e-13)
+
+    @pytest.mark.parametrize("source, target", [
+        ("Display P3", "sRGB"), ("ProPhoto RGB", "sRGB"), ("Adobe RGB (1998)", "sRGB"),
+        ("ITU-R BT.2020", "sRGB"), ("ACES2065-1", "sRGB"), ("sRGB", "sRGB"), ("sRGB", "ITU-R BT.2020"),
+    ])
+    @pytest.mark.parametrize("decode, encode", [(True, True), (True, False), (False, True), (False, False)])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_rgb_to_rgb_matches_colour(self, rgb, source, target, decode, encode, dtype):
+        rgb = rgb.astype(dtype)
+        expected = colour.RGB_to_RGB(rgb, source, target, apply_cctf_decoding=decode, apply_cctf_encoding=encode)
+        actual = rgb_to_rgb(rgb, source, target, apply_cctf_decoding=decode, apply_cctf_encoding=encode)
+        assert actual.dtype == np.float64
+        np.testing.assert_allclose(actual, expected, atol=1e-12, equal_nan=True)
+
+    def test_rgb_to_rgb_rejects_unknown_colourspace_like_colour(self, rgb):
+        with pytest.raises(ValueError):
+            rgb_to_rgb(rgb, "not a colour space", "sRGB")
 
     def test_matrix_rgb_to_xyz_is_cached_and_square(self):
         M = matrix_rgb_to_xyz_adapted("sRGB", _illuminant_to_xy("D55"), "CAT16")

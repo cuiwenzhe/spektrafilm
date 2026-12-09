@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import colour
 import numpy as np
-from colour.models.rgb.transfer_functions.srgb import eotf_inverse_sRGB
+from colour.models.rgb.transfer_functions.srgb import eotf_inverse_sRGB, eotf_sRGB
 from colour.utilities import domain_range_scale
 from numba import njit, prange
 
@@ -193,9 +193,81 @@ def encode_rgb_cctf(rgb: np.ndarray, color_space: str) -> np.ndarray:
         return cctf(rgb)
 
 
+@njit(parallel=True, cache=True)
+def _srgb_decode_kernel(data, out):
+    # colour.models.eotf_sRGB: linear below eotf_inverse_sRGB(0.0031308).
+    n = data.shape[0]
+    threshold = 0.0031308 * 12.92
+    for i in prange(n):
+        V = np.float64(data[i])
+        if V <= threshold:
+            out[i] = V / 12.92
+        else:
+            out[i] = ((V + 0.055) / 1.055) ** 2.4
+
+
+def _rgb_colourspace(name: str):
+    # colour.RGB_to_RGB reports an unknown colourspace as a ValueError.
+    try:
+        return colour.RGB_COLOURSPACES[name]
+    except KeyError as exc:
+        raise ValueError(f'"{name}" is not a known RGB colourspace') from exc
+
+
+def rgb_to_rgb(
+    rgb: np.ndarray,
+    input_color_space: str,
+    output_color_space: str,
+    *,
+    apply_cctf_decoding: bool = False,
+    apply_cctf_encoding: bool = False,
+) -> np.ndarray:
+    """Equivalent of colour.RGB_to_RGB(rgb, input_color_space,
+    output_color_space, apply_cctf_decoding=..., apply_cctf_encoding=...)
+    for an (..., 3) CPU array. Returns float64 like colour does.
+
+    The composed matrix comes from colour, so the result matches it to
+    rounding. The sRGB transfer functions run in fused parallel kernels;
+    any other transfer function falls back to colour's implementation.
+    """
+    cs_in = _rgb_colourspace(input_color_space)
+    cs_out = _rgb_colourspace(output_color_space)
+    data = np.ascontiguousarray(rgb)
+    shape = data.shape
+
+    decoding = cs_in.cctf_decoding if apply_cctf_decoding else None
+    if decoding is eotf_sRGB:
+        out = np.empty(data.size, dtype=np.float64)
+        _srgb_decode_kernel(data.ravel(), out)
+        data = out.reshape(shape)
+    elif decoding is not None:
+        with domain_range_scale("ignore"):
+            data = decoding(data)
+    data = np.ascontiguousarray(data, dtype=np.float64)
+
+    key = ("rgb_to_rgb", input_color_space, output_color_space)
+    M = _MATRIX_CACHE.get(key)
+    if M is None:
+        M = np.ascontiguousarray(colour.matrix_RGB_to_RGB(cs_in, cs_out), dtype=np.float64)
+        _MATRIX_CACHE[key] = M
+    data = apply_matrix_3x3(data, M)
+
+    encoding = cs_out.cctf_encoding if apply_cctf_encoding else None
+    if encoding is eotf_inverse_sRGB:
+        flat = data.ravel()
+        out = np.empty_like(flat)
+        _srgb_encode_kernel(flat, out)
+        data = out.reshape(shape)
+    elif encoding is not None:
+        with domain_range_scale("ignore"):
+            data = encoding(data)
+    return data
+
+
 def warmup_fast_color():
     rgb = np.random.rand(8, 8, 3)
     M = np.eye(3)
     apply_matrix_3x3(rgb, M)
     rgb_to_tc_b_matrix(rgb, M)
     encode_rgb_cctf(rgb, "sRGB")
+    rgb_to_rgb(rgb.astype(np.float32), "sRGB", "sRGB", apply_cctf_decoding=True, apply_cctf_encoding=True)
