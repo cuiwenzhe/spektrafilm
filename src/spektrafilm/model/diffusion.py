@@ -24,8 +24,8 @@ def apply_unsharp_mask(image, sigma=0.0, amount=0.0):
     """
     # image_blur = scipy.ndimage.gaussian_filter(image, sigma=(sigma, sigma, 0))
     image_blur = fast_gaussian_filter(image, sigma)
-    image_sharp = image + amount * (image - image_blur)
-    return image_sharp
+    # image + amount * (image - blur), accumulated in the blur's own buffer
+    return axpby_inplace(image_blur, image, -amount, 1.0 + amount)
 
 
 def apply_halation_um(raw, halation, pixel_size_um):

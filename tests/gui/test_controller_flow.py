@@ -62,8 +62,9 @@ def _run_simulation_case(
     monkeypatch.setattr(controller_module, 'collect_gui_state', lambda *, widgets: gui_state)
     monkeypatch.setattr(controller_module, 'build_params_from_state', lambda state: object())
 
-    def fake_process_image_with_runtime(image, _params):
+    def fake_process_image_with_runtime(image, _params, *, source_token=None):
         captured['processing_input'] = image.copy()
+        captured['source_token'] = source_token
         return simulated_image.copy()
 
     def fake_prepare_output_display_image(
@@ -155,6 +156,58 @@ def test_show_startup_placeholder_builds_portrait_preview_stack_and_homes_view(m
     assert controller._current_input_image is None
     assert controller._current_preview_image is None
     assert captured['reset_view'] is True
+
+
+def _load_with_detected_color_space(monkeypatch, detect) -> tuple[SimpleNamespace, dict[str, object]]:
+    section = SimpleNamespace(
+        input_color_space=SimpleNamespace(value='ProPhoto RGB'),
+        input_cctf_decoding=SimpleNamespace(value=False),
+    )
+    controller = GuiController(viewer=object(), widgets=SimpleNamespace(input_image=section))
+    captured: dict[str, object] = {}
+
+    def fake_set_or_add_input_stack(image) -> None:
+        # the preview is built from the widgets, so they must be set by now
+        captured['at_stack'] = (section.input_color_space.value, section.input_cctf_decoding.value)
+
+    monkeypatch.setattr(controller_module, 'load_image_oiio', lambda path: np.zeros((4, 2, 3), dtype=np.float32))
+    monkeypatch.setattr(controller_module, 'detect_color_space', detect)
+    monkeypatch.setattr(controller_module, 'set_status', lambda viewer, message, **kwargs: captured.__setitem__('status', message))
+    monkeypatch.setattr(controller, '_set_or_add_input_stack', fake_set_or_add_input_stack)
+    monkeypatch.setattr(controller, '_request_auto_preview_if_enabled', lambda: None)
+
+    controller.load_input_image('C:/tmp/example.tif')
+    return section, captured
+
+
+def test_load_input_image_sets_color_space_found_in_the_file(monkeypatch) -> None:
+    detected = SimpleNamespace(color_space='Adobe RGB (1998)', cctf_encoded=True, detected=True, note="ICC profile 'Adobe RGB' (encoded)")
+
+    section, captured = _load_with_detected_color_space(monkeypatch, lambda path: detected)
+
+    assert captured['at_stack'] == ('Adobe RGB (1998)', True)
+    assert section.input_color_space.value == 'Adobe RGB (1998)'
+    assert section.input_cctf_decoding.value is True
+    assert captured['status'] == "Input color space: Adobe RGB (1998), encoded (from ICC profile 'Adobe RGB' (encoded))"
+
+
+def test_load_input_image_assumes_srgb_when_the_file_says_nothing(monkeypatch) -> None:
+    detected = SimpleNamespace(color_space='sRGB', cctf_encoded=True, detected=False, note='no colour space information in the file')
+
+    section, captured = _load_with_detected_color_space(monkeypatch, lambda path: detected)
+
+    assert captured['at_stack'] == ('sRGB', True)
+    assert captured['status'] == 'Input color space: assuming sRGB, encoded (no colour space information in the file)'
+
+
+def test_load_input_image_keeps_settings_when_detection_fails(monkeypatch) -> None:
+    def broken(path):
+        raise RuntimeError('unreadable metadata')
+
+    section, captured = _load_with_detected_color_space(monkeypatch, broken)
+
+    assert captured['at_stack'] == ('ProPhoto RGB', False)
+    assert 'status' not in captured
 
 
 def test_load_input_image_requests_auto_preview_once_when_enabled(monkeypatch) -> None:

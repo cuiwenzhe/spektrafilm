@@ -74,6 +74,7 @@ class ScanningStage:
             use_lut=use_lut,
         )
         xyz = pow10_scaled(log_xyz)
+        del log_xyz  # full-size buffers are released as soon as the next one exists
         xyz = self._color_reference_service.black_white_xyz_correction(xyz)
         illuminant_xyz = contract("k,kl->l", scan_illuminant, STANDARD_OBSERVER_CMFS[:]) / normalization
         illuminant_xy = colour.XYZ_to_xy(illuminant_xyz)
@@ -83,6 +84,7 @@ class ScanningStage:
         rgb = apply_matrix_3x3(
             xyz, matrix_xyz_to_rgb_adapted(self._io.output_color_space, illuminant_xy)
         )
+        del xyz
         # Output gamut compression. Compresses chromaticities the
         # simulation reached that fall outside the output primaries
         # cube; for perceptual algorithms (oklch / oklrab / jzazbz /

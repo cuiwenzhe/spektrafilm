@@ -220,16 +220,15 @@ def _apply_grain_layers_fast(density_cmy_layers, density_cmy_out,
     blur_is_identity = grain_blur_dye_clouds_um <= 0 or all(_dye_cloud_blur_is_identity(sg) for sg in sigma_blur.ravel())
     if on_gpu:
         from spektrafilm.gpu import kernels as G
-        if blur_is_identity:
-            density_cmy_out[...] = G.grain_layers(density_cmy_layers, density_max_layers, n_particles_per_pixel, uniformity)
-            return
-        for ch in range(3):
-            for sl in range(3):
-                grain = G.grain_layer_single(density_cmy_layers, sl, ch,
-                                             density_max_layers[sl, ch], n_particles_per_pixel[sl, ch], uniformity[ch])
-                if not _dye_cloud_blur_is_identity(sigma_blur[sl, ch]):
-                    grain = fast_gaussian_filter(grain, float(sigma_blur[sl, ch]), overwrite=True)
-                density_cmy_out[:, :, ch] += grain
+        # One pass draws every sublayer. Only those whose dye clouds are wide
+        # enough to blur come back on their own; the rest are summed in place.
+        blurred = [] if blur_is_identity else [
+            (sl, ch) for ch in range(3) for sl in range(3)
+            if not _dye_cloud_blur_is_identity(sigma_blur[sl, ch])]
+        _, planes = G.grain_layers(density_cmy_layers, density_max_layers, n_particles_per_pixel, uniformity,
+                                   separate=blurred, out=density_cmy_out)
+        for (sl, ch), grain in zip(blurred, planes):
+            density_cmy_out[:, :, ch] += fast_gaussian_filter(grain, float(sigma_blur[sl, ch]), overwrite=True)
         return
     if blur_is_identity:
         _grain_layers_fused(density_cmy_layers, density_max_layers, n_particles_per_pixel,

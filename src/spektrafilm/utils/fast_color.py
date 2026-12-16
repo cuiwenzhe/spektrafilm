@@ -193,6 +193,26 @@ def encode_rgb_cctf(rgb: np.ndarray, color_space: str) -> np.ndarray:
         return cctf(rgb)
 
 
+def decode_rgb_cctf(rgb: np.ndarray, color_space: str) -> np.ndarray:
+    """Undo ``color_space``'s transfer function, on whichever device ``rgb``
+    lives. On the CPU this is colour's own decoding. colour cannot take a GPU
+    array, so there the sRGB curve (sRGB, Display P3) runs in a kernel and any
+    other curve makes a round trip through host memory.
+    """
+    cctf = colour.RGB_COLOURSPACES[color_space].cctf_decoding
+    if cctf is None:
+        return rgb
+    if is_gpu_array(rgb):
+        if cctf is eotf_sRGB:
+            from spektrafilm.gpu import kernels as G
+            return G.decode_srgb(rgb)
+        import cupy as cp
+        with domain_range_scale("ignore"):
+            return cp.asarray(cctf(cp.asnumpy(rgb)), dtype=rgb.dtype)
+    with domain_range_scale("ignore"):
+        return cctf(rgb)
+
+
 @njit(parallel=True, cache=True)
 def _srgb_decode_kernel(data, out):
     # colour.models.eotf_sRGB: linear below eotf_inverse_sRGB(0.0031308).

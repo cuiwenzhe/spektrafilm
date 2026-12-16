@@ -63,6 +63,27 @@ def test_rgb_to_tc_b_matrix(cp, dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_decode_srgb(cp, G, dtype):
+    from colour.models import eotf_sRGB
+
+    image = _image(dtype, 0.0, 1.2)
+    image[0, 0] = (0.0, 0.0031308 * 12.92, 0.02)
+    _check(cp, G.decode_srgb(cp.asarray(image)), eotf_sRGB(image.astype(np.float64)), dtype)
+
+
+@pytest.mark.parametrize("color_space", ["sRGB", "Display P3", "Adobe RGB (1998)", "ProPhoto RGB", "ITU-R BT.2020", "DCI-P3", "ACES2065-1"])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_decode_rgb_cctf_matches_cpu_for_every_input_space(cp, G, dtype, color_space):
+    from spektrafilm.utils.fast_color import decode_rgb_cctf
+
+    image = _image(dtype, 0.0, 1.0)
+    decoded = decode_rgb_cctf(cp.asarray(image), color_space)
+
+    assert isinstance(decoded, cp.ndarray)
+    _check(cp, decoded, decode_rgb_cctf(image.astype(np.float64), color_space), dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_encode_srgb(cp, G, dtype):
     from colour.models import eotf_inverse_sRGB
 
@@ -158,18 +179,32 @@ def test_grain_layers_have_the_particle_model_statistics(cp, G, dtype):
     np.testing.assert_allclose(cp.asnumpy(density.materialize()), np.broadcast_to(p * dmax, (600, 500, 3, 3)), rtol=1e-5)
     sat = 1.0 - p * unif * (1.0 - 1e-6)
 
-    fused = cp.asnumpy(G.grain_layers(density, dmax, npp, unif)).astype(np.float64)
-    assert np.isfinite(fused).all() and fused.min() >= 0.0
-    np.testing.assert_allclose(fused.mean(axis=(0, 1)), (p * dmax).sum(axis=0), rtol=5e-3)
-    np.testing.assert_allclose(fused.var(axis=(0, 1)), (p * dmax * dmax / npp * sat).sum(axis=0), rtol=3e-2)
+    mean = p * dmax
+    variance = p * dmax * dmax / npp * sat
 
-    for sl, ch in [(0, 2), (2, 1)]:
-        single = G.grain_layer_single(density, sl, ch, dmax[sl, ch], npp[sl, ch], unif[ch])
-        assert single.dtype == dtype
+    summed, planes = G.grain_layers(density, dmax, npp, unif)
+    assert planes == [] and summed.shape == (600, 500, 3) and summed.dtype == dtype
+    summed = cp.asnumpy(summed).astype(np.float64)
+    assert np.isfinite(summed).all() and summed.min() >= 0.0
+    np.testing.assert_allclose(summed.mean(axis=(0, 1)), mean.sum(axis=0), rtol=5e-3)
+    np.testing.assert_allclose(summed.var(axis=(0, 1)), variance.sum(axis=0), rtol=3e-2)
+
+    # Sublayers asked for separately come back on their own and leave the sum.
+    separate = [(0, 2), (2, 1)]
+    target = cp.empty((600, 500, 3), dtype=dtype)
+    summed, planes = G.grain_layers(density, dmax, npp, unif, separate=separate, out=target)
+    assert cp.shares_memory(summed, target) and len(planes) == 2
+    in_sum = np.ones((3, 3), dtype=bool)
+    for (sl, ch), single in zip(separate, planes):
+        in_sum[sl, ch] = False
+        assert single.dtype == dtype and single.shape == (600, 500)
         single = cp.asnumpy(single).astype(np.float64)
         assert np.isfinite(single).all()
-        np.testing.assert_allclose(single.mean(), p * dmax[sl, ch], rtol=5e-3)
-        np.testing.assert_allclose(single.var(), p * dmax[sl, ch] ** 2 / npp[sl, ch] * sat[ch], rtol=3e-2)
+        np.testing.assert_allclose(single.mean(), mean[sl, ch], rtol=5e-3)
+        np.testing.assert_allclose(single.var(), variance[sl, ch], rtol=3e-2)
+    summed = cp.asnumpy(summed).astype(np.float64)
+    np.testing.assert_allclose(summed.mean(axis=(0, 1)), (mean * in_sum).sum(axis=0), rtol=5e-3)
+    np.testing.assert_allclose(summed.var(axis=(0, 1)), (variance * in_sum).sum(axis=0), rtol=3e-2)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

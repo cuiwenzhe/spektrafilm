@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
+import hashlib
+import pickle
 from time import perf_counter
 
 import numpy as np
@@ -17,6 +20,19 @@ from spektrafilm.runtime.stages import FilmingStage, PrintingStage, ScanningStag
 from spektrafilm.runtime.topology import Node, Tap, run_topology
 from spektrafilm.utils.timings import format_timings
 
+
+
+# Fields of params.io that only the scanning stage reads.
+_OUTPUT_ONLY_IO_FIELDS = ('output_color_space', 'output_cctf_encoding', 'output_gamut_compress')
+
+
+@dataclasses.dataclass
+class _FilmSideResult:
+    """The developed film of one source image, kept for the runs that follow."""
+    source: object
+    key: bytes
+    cmy_film: object
+    pixel_size_um: float
 
 
 class SimulationPipeline:
@@ -103,14 +119,24 @@ class SimulationPipeline:
         if self._device not in ('cpu', 'cuda'):
             raise ValueError(f"settings.device must be 'cpu' or 'cuda', got {self._device!r}")
         self._topology: list[Node] = self._build_topology()
+        if not update_params:
+            # survives update(): reuse is decided per run, from the new params
+            self._film_side_result: _FilmSideResult | None = None
 
-    def process(self, image, *, inject: str | None = None, collect: str | None = None):
+    def process(self, image, *, inject: str | None = None, collect: str | None = None, source_token=None):
         """Run the pipeline.
 
         Defaults run end-to-end (``rgb_in`` → ``rgb_out``). Pass
         ``inject`` / ``collect`` to enter or exit at a named tap.
         Call-site kwargs override the persistent :class:`TapsParams`
         defaults.
+
+        ``source_token`` is an object standing for the content of ``image``,
+        such as the array it was loaded into. Passing one keeps the developed
+        film (``cmy_film``, one full-size buffer) after an end-to-end run; a
+        later run with the same token object, and with no change to anything
+        the film side depends on, then starts from it and only prints and
+        scans. The grain is part of what is kept.
         """
         inject = inject or self.taps.inject or Tap.RGB_IN
         collect = collect or self.taps.collect or Tap.RGB_OUT
@@ -118,6 +144,8 @@ class SimulationPipeline:
         self.timings.clear()
         start = perf_counter()
         try:
+            if source_token is not None and inject == Tap.RGB_IN and collect == Tap.RGB_OUT:
+                image, inject = self._developed_film(image, source_token), Tap.CMY_FILM
             result = run_topology(
                 self._topology, inject, collect, image,
                 on_fire=self._record_node_timing,
@@ -181,6 +209,41 @@ class SimulationPipeline:
             ) = self._filming_stage._compute_density_spectral_midgray_to_balance_print()
 
     # private methods
+
+    def _film_side_key(self) -> bytes | None:
+        """Digest of everything the nodes up to ``cmy_film`` read, bar the image."""
+        p = self._params
+        io = {f.name: getattr(p.io, f.name) for f in dataclasses.fields(p.io)
+              if f.name not in _OUTPUT_ONLY_IO_FIELDS}
+        # The one film-side value that depends on print and scanner settings.
+        # Evaluating it also sets up the references the scanning stage reads.
+        correction = np.asarray(
+            self._color_reference_service.black_white_filming_exposure_correction(), dtype=float)
+        parts = (p.camera, p.film, p.film_render, p.settings, p.debug, io,
+                 self._device, str(self._compute_dtype), correction)
+        try:
+            return hashlib.blake2b(pickle.dumps(parts, protocol=4), digest_size=16).digest()
+        except (pickle.PicklingError, TypeError, AttributeError):
+            return None   # cannot be compared: never reuse
+
+    def _developed_film(self, image, source_token):
+        """``cmy_film`` of ``image``, from the previous run when that is still valid."""
+        key = self._film_side_key()
+        kept = self._film_side_result
+        if kept is not None and key is not None and kept.source is source_token and kept.key == key:
+            # preprocess is skipped, and with it the pixel size it works out
+            self._resize_service.pixel_size_um = kept.pixel_size_um
+            self.timings['film side (reused)'] = 0.0
+            return kept.cmy_film
+        self._film_side_result = kept = None   # free the old buffer before the new one is built
+        cmy_film = run_topology(
+            self._topology, Tap.RGB_IN, Tap.CMY_FILM, image,
+            on_fire=self._record_node_timing,
+        )
+        if key is not None:
+            self._film_side_result = _FilmSideResult(
+                source_token, key, cmy_film, self._resize_service.pixel_size_um)
+        return cmy_film
 
     def _cast_output(self, fn):
         """Wrap a stage callable so its output is stored in compute_dtype."""

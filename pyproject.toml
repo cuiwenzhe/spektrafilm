@@ -52,6 +52,7 @@ dev = [
 
 [project.scripts]
 spektrafilm = "spektrafilm_gui.app:main"
+spektrafilm-run = "spektrafilm_gui.batch:main"
 spektrafilm-lut = "spektrafilm_lut_creator.cli:main"
 
 [tool.setuptools]

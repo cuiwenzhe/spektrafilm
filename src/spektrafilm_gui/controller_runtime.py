@@ -21,6 +21,8 @@ class SimulationRequest:
     params: object
     output_color_space: str
     use_display_transform: bool
+    # the array `image` was taken from; lets the simulator recognise a rerun on the same picture
+    source_token: object = None
 
 
 @dataclass(slots=True)
@@ -235,7 +237,10 @@ def execute_simulation_request(
     run_simulation_fn: Callable[[np.ndarray, object], np.ndarray],
     prepare_output_display_image_fn: Callable[..., tuple[np.ndarray, str]],
 ) -> SimulationResult:
-    scan = run_simulation_fn(request.image, request.params)
+    if request.source_token is None:
+        scan = run_simulation_fn(request.image, request.params)
+    else:
+        scan = run_simulation_fn(request.image, request.params, source_token=request.source_token)
     scan_display, display_status = prepare_output_display_image_fn(
         scan,
         output_color_space=request.output_color_space,

@@ -19,9 +19,17 @@ class Simulator:
     def __init__(self, params: RuntimePhotoParams):
         self._pipeline = SimulationPipeline(params) # should stay private
 
-    def process(self, image):
-        """Process the input image through the simulation pipeline and return the final result."""
-        return self._pipeline.process(image)
+    def process(self, image, *, source_token=None):
+        """Process the input image through the simulation pipeline and return the final result.
+
+        Pass the same `source_token` object for runs on the same image to
+        have the developed film kept between them: a run that changed only
+        print or scanner parameters then skips the film side
+        (see `SimulationPipeline.process`).
+        """
+        if source_token is None:
+            return self._pipeline.process(image)
+        return self._pipeline.process(image, source_token=source_token)
 
     def update_params(self, params):
         """Update the parameters of the simulation pipeline."""

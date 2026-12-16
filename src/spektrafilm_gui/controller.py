@@ -109,6 +109,10 @@ def load_image_oiio(*args, **kwargs):
     return import_module('spektrafilm.utils.io').load_image_oiio(*args, **kwargs)
 
 
+def detect_color_space(*args, **kwargs):
+    return import_module('spektrafilm.utils.color_space_detect').detect_color_space(*args, **kwargs)
+
+
 def save_image_oiio(*args, **kwargs):
     return import_module("spektrafilm.utils.io").save_image_oiio(*args, **kwargs)
 
@@ -179,9 +183,32 @@ class GuiController:
 
     def load_input_image(self, path: str) -> None:
         image = load_image_oiio(path)[..., :3]
+        color_space_status = self._apply_detected_input_color_space(path)
         self._current_input_path = path
         self._set_or_add_input_stack(image)
+        if color_space_status:
+            set_status(self._viewer, color_space_status)
         self._request_auto_preview_if_enabled()
+
+    def _apply_detected_input_color_space(self, path: str) -> str | None:
+        """Set the input colour space and CCTF decoding from what the file
+        says, sRGB when it says nothing. Returns the status line to show."""
+        section = getattr(self._widgets, 'input_image', None)
+        color_space_editor = getattr(section, 'input_color_space', None)
+        cctf_editor = getattr(section, 'input_cctf_decoding', None)
+        if color_space_editor is None or cctf_editor is None:
+            return None
+        try:
+            detected = detect_color_space(path)
+            color_space_editor.value = detected.color_space
+            cctf_editor.value = bool(detected.cctf_encoded)
+        except Exception:  # detection must never stop an image from loading
+            return None
+
+        transfer = 'encoded' if detected.cctf_encoded else 'linear'
+        if detected.detected:
+            return f'Input color space: {detected.color_space}, {transfer} (from {detected.note})'
+        return f'Input color space: assuming {detected.color_space}, {transfer} ({detected.note})'
 
     def load_raw_image(self, path: str) -> None:
         gui_state = collect_gui_state(widgets=self._widgets)
@@ -626,7 +653,7 @@ class GuiController:
             pil_image_module=PILImage,
         )
 
-    def _process_image_with_runtime(self, image_data: np.ndarray, params) -> np.ndarray:
+    def _process_image_with_runtime(self, image_data: np.ndarray, params, *, source_token=None) -> np.ndarray:
         apply_stocks_specifics = (
             self._runtime_simulator is None
             or self._next_runtime_digest_applies_stock_specifics
@@ -641,7 +668,11 @@ class GuiController:
             else:
                 self._runtime_simulator.update_params(digested_params)
             self._next_runtime_digest_applies_stock_specifics = False
-            return self._runtime_simulator.process(image_data)
+            if source_token is None:
+                return self._runtime_simulator.process(image_data)
+            # Same picture as the last run: the simulator starts from the
+            # developed film unless a film-side parameter changed.
+            return self._runtime_simulator.process(image_data, source_token=source_token)
         except Exception:
             self._runtime_simulator = None
             raise
@@ -710,6 +741,7 @@ class GuiController:
             params=params,
             output_color_space=state.simulation.io.output_color_space,
             use_display_transform=state.gui_only.display.use_display_transform,
+            source_token=image_data,
         )
 
         worker = runtime.SimulationWorker(request, execute_request=self._execute_simulation_request)
@@ -774,7 +806,7 @@ class GuiController:
         )
 
         image = np.double(image_data)
-        scan = self._process_image_with_runtime(image, params)
+        scan = self._process_image_with_runtime(image, params, source_token=image_data)
         scan_display, display_status = self._prepare_output_display_image(
             scan,
             output_color_space=state.simulation.io.output_color_space,

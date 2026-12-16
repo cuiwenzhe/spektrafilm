@@ -9,7 +9,7 @@ import scipy.special
 
 from spektrafilm.profiles.io import Hanatos2025SensitivityAdaptation
 from spektrafilm.utils.fast_interp_lut import apply_lut_cubic_2d
-from spektrafilm.utils.fast_color import matrix_rgb_to_xyz_adapted, rgb_to_tc_b_matrix
+from spektrafilm.utils.fast_color import decode_rgb_cctf, matrix_rgb_to_xyz_adapted, rgb_to_tc_b_matrix
 from colour.utilities import domain_range_scale
 from spektrafilm.config import SPECTRAL_SHAPE, STANDARD_OBSERVER_CMFS
 from spektrafilm.model.illuminants import standard_illuminant
@@ -139,10 +139,7 @@ def _rgb_to_tc_b(rgb, color_space='ITU-R BT.2020', apply_cctf_decoding=False, re
     # the tc_lut handles OOG chromaticities; _tri2quad clamps the lookup
     # coordinates to [0, 1].
     if apply_cctf_decoding:
-        cs = colour.RGB_COLOURSPACES[color_space]
-        if cs.cctf_decoding is not None:
-            with domain_range_scale("ignore"):
-                rgb = cs.cctf_decoding(rgb)
+        rgb = decode_rgb_cctf(rgb, color_space)
     M = matrix_rgb_to_xyz_adapted(color_space, illu_xy, 'CAT16')
     tc, b = rgb_to_tc_b_matrix(rgb, M)
     return tc, b

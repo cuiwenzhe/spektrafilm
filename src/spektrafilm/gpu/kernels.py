@@ -184,6 +184,28 @@ def encode_srgb(rgb):
     return out.reshape(rgb.shape)
 
 
+def _make_srgb_decode(f):
+    def _k_srgb_decode(data, out):
+        i = cuda.grid(1)
+        if i < data.shape[0]:
+            V = f(data[i])
+            if V <= f(0.0031308 * 12.92):
+                out[i] = V / f(12.92)
+            else:
+                out[i] = ((V + f(0.055)) / f(1.055)) ** f(2.4)
+    return _k_srgb_decode
+
+
+_K_SRGB_DECODE = _precisions(_make_srgb_decode)
+
+
+def decode_srgb(rgb):
+    flat = cp.ascontiguousarray(rgb).ravel()
+    out = cp.empty_like(flat)
+    _K_SRGB_DECODE[_precision(flat)][_blocks(flat.shape[0]), TPB](flat, out)
+    return out.reshape(rgb.shape)
+
+
 def _make_pow10_scaled(f):
     def _k_pow10_scaled(log_x, scale, out):
         i = cuda.grid(1)
@@ -736,7 +758,8 @@ def _make_grain_layers(f):
     curve_position, sublayer_density = _SUBLAYER_HELPERS[np.dtype(f)]
     grain_sample = _make_grain_sample(f)
 
-    def _k_grain_layers(density, x_axis, inv_dx, y_layers, sign, offset, dmax, npp, unif, out, states):
+    def _k_grain_layers(density, x_axis, inv_dx, y_layers, sign, offset, dmax, npp, unif, slot,
+                        out, separate, states):
         tid = cuda.grid(1)
         stride = cuda.gridsize(1)
         for i in range(tid, density.shape[0], stride):
@@ -744,8 +767,13 @@ def _make_grain_layers(f):
                 low, t = curve_position(density, x_axis, inv_dx, sign, i, ch)
                 acc = f(0.0)
                 for sl in range(y_layers.shape[1]):
-                    acc += grain_sample(sublayer_density(y_layers, offset, low, t, sl, ch),
-                                        dmax[sl, ch], npp[sl, ch], unif[ch], states, tid)
+                    grain = grain_sample(sublayer_density(y_layers, offset, low, t, sl, ch),
+                                         dmax[sl, ch], npp[sl, ch], unif[ch], states, tid)
+                    k = slot[sl, ch]
+                    if k < 0:
+                        acc += grain
+                    else:
+                        separate[k, i] = grain
                 out[i, ch] = acc
     return _k_grain_layers
 
@@ -753,42 +781,29 @@ def _make_grain_layers(f):
 _K_GRAIN_LAYERS = _precisions(_make_grain_layers)
 
 
-def grain_layers(layers, density_max_layers, n_particles, uniformity):
-    """Grain summed over the sublayers of a `SublayerDensities`, as an (H, W, 3) array."""
+def grain_layers(layers, density_max_layers, n_particles, uniformity, separate=(), out=None):
+    """Grain of every (sublayer, channel) of a `SublayerDensities`, in one pass.
+
+    Returns ``(summed, planes)``: the (H, W, 3) sum over the sublayers, written
+    to ``out`` when given, and one (H, W) array for each ``(sublayer, channel)``
+    listed in ``separate``. Those are left out of the sum, for the caller to
+    filter before adding them.
+    """
     args = layers.kernel_args()
-    out = cp.empty_like(args[0])
+    n = args[0].shape[0]
     dtype = layers.dtype
+    if out is None:
+        out = cp.empty_like(args[0])
+    slot = np.full(layers.shape[-2:], -1, dtype=np.int32)
+    for k, (sl, ch) in enumerate(separate):
+        slot[sl, ch] = k
+    planes = cp.empty((max(len(separate), 1), n if separate else 1), dtype=args[0].dtype)
     _K_GRAIN_LAYERS[dtype][_RNG_THREADS // TPB, TPB](
         *args, cp.asarray(density_max_layers, dtype=dtype), cp.asarray(n_particles, dtype=dtype),
-        cp.asarray(uniformity, dtype=dtype), out, _rng_states())
-    return out.reshape(layers.shape[:-2] + (3,))
-
-
-def _make_grain_layer_single(f):
-    curve_position, sublayer_density = _SUBLAYER_HELPERS[np.dtype(f)]
-    grain_sample = _make_grain_sample(f)
-
-    def _k_grain_layer_single(density, x_axis, inv_dx, y_layers, sign, offset, sl, ch, dmax, npp, unif, out, states):
-        tid = cuda.grid(1)
-        stride = cuda.gridsize(1)
-        for i in range(tid, density.shape[0], stride):
-            low, t = curve_position(density, x_axis, inv_dx, sign, i, ch)
-            out[i] = grain_sample(sublayer_density(y_layers, offset, low, t, sl, ch),
-                                  dmax, npp, unif, states, tid)
-    return _k_grain_layer_single
-
-
-_K_GRAIN_LAYER_SINGLE = _precisions(_make_grain_layer_single)
-
-
-def grain_layer_single(layers, sl, ch, density_max, n_particles, uniformity):
-    """Grain of one (sublayer, channel) of a `SublayerDensities`, as an (H, W) array."""
-    args = layers.kernel_args()
-    out = cp.empty(args[0].shape[0], dtype=args[0].dtype)
-    f = layers.dtype.type
-    _K_GRAIN_LAYER_SINGLE[layers.dtype][_RNG_THREADS // TPB, TPB](
-        *args, int(sl), int(ch), f(density_max), f(n_particles), f(uniformity), out, _rng_states())
-    return out.reshape(layers.shape[:-2])
+        cp.asarray(uniformity, dtype=dtype), cp.asarray(slot),
+        out.reshape(n, 3), planes, _rng_states())
+    shape = layers.shape[:-2]
+    return out.reshape(shape + (3,)), [planes[k].reshape(shape) for k in range(len(separate))]
 
 
 def _make_lognormal(f):
